@@ -54,6 +54,7 @@ private slots:
     void journalAndLogFilesArePrivate();
     void volatileDestinationBlocks();
     void resumeReusesVerifiedAndRemovesStrayTempFiles();
+    void journalReadCapsHugeFiles();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -1051,6 +1052,28 @@ void MoverTest::resumeReusesVerifiedAndRemovesStrayTempFiles()
     QVERIFY(!QFileInfo::exists(stray));
     QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// A pathologically large journal.json must be rejected, not slurped whole.
+void MoverTest::journalReadCapsHugeFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+    const QString opId = QStringLiteral("huge-journal");
+    QVERIFY(QDir().mkpath(JournalStore::operationDir(opId)));
+    const QString path = JournalStore::journalPath(opId);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QVERIFY(file.write(QByteArray(5 * 1024 * 1024, 'x')) == 5 * 1024 * 1024);
+    file.close();
+    QString readError;
+    QVERIFY(JournalStore::readObject(path, &readError).isEmpty());
+    QVERIFY(!readError.isEmpty());
+    // And it is skipped when listing operations.
+    QVERIFY(MoveExecutor::unfinishedOperations().isEmpty());
 }
 
 void MoverTest::revalidateRejectsChangedMount()

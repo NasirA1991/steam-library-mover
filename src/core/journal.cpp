@@ -95,6 +95,14 @@ QJsonObject readObject(const QString &path, QString *error)
             *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
         return {};
     }
+    constexpr qint64 kMaxJournalBytes = 4 * 1024 * 1024;
+    if (file.size() > kMaxJournalBytes) {
+        if (error)
+            *error = QStringLiteral("Invalid journal %1: file is larger than %2 bytes")
+                         .arg(path)
+                         .arg(kMaxJournalBytes);
+        return {};
+    }
     QJsonParseError parseError {};
     const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
