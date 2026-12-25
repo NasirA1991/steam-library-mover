@@ -52,6 +52,7 @@ private slots:
     void rollbackRefusesDestinationOutsideLibraryUnderRoot();
     void resumeAllowsPrefixUnderSteamRoot();
     void journalAndLogFilesArePrivate();
+    void volatileDestinationBlocks();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -969,6 +970,35 @@ void MoverTest::journalAndLogFilesArePrivate()
     QCOMPARE(st.st_mode & 0777, 0600);
     QVERIFY(::stat(QFile::encodeName(result.logPath).constData(), &st) == 0);
     QCOMPARE(st.st_mode & 0777, 0600);
+}
+
+// SAFETY.md: "A network filesystem destination is refused; local block-backed
+// filesystems only." tmpfs/ramfs/overlay are not block-backed and lose data on
+// reboot, so they must be blockers, not warnings.
+void MoverTest::volatileDestinationBlocks()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, QStringLiteral("tmpfs"), FsClass::Posix);
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY2(plan.hasBlocker(), qPrintable(QStringLiteral("tmpfs destination must be a blocker")));
+    bool found = false;
+    for (const Issue &issue : plan.issues) {
+        if (issue.code == QStringLiteral("volatile-filesystem"))
+            found = issue.isBlocker();
+    }
+    QVERIFY(found);
 }
 
 void MoverTest::revalidateRejectsChangedMount()
