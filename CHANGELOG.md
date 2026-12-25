@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- Rollback now works after a crash between the `libraryfolders.vdf` commit and the source-manifest
+  removal: the existence of the source manifest is the guard, as documented in `docs/SAFETY.md`.
+- Rollback and resume validation is stricter: destinations must be inside the destination library
+  (Proton prefixes may also be under the destination's resolved `compatdata` target), and a journal
+  component whose destination is also its source is refused, so a crafted journal cannot delete a
+  shared prefix or anything else under the Steam root.
+- Resume now accepts valid moves whose Proton prefix lands under the Steam root via a shared
+  `compatdata` symlink.
+- `SLM_DISABLE_ARTWORK=1` stays authoritative over the persisted artwork setting, so the app can be
+  kept fully local as documented.
+- The Recovery dialog disables its action buttons while a resume is running, preventing re-entrant
+  resume/rollback on the same operation.
+- The transfer dialog disables Cancel and says so once the manifest commit has started (the executor
+  intentionally ignores cancel from that point).
+- A warning is shown when no sleep inhibitor could be acquired for a move.
+- Operation logs (`log.txt`) are created with mode 0600 as documented, also repairing older logs.
+- tmpfs/ramfs/overlay destinations are now blockers, matching the "local block-backed filesystems
+  only" guarantee in `docs/SAFETY.md`.
+- A sparse copy that aborts partway resets the partial output and hash before falling back to a
+  normal copy, so verification cannot fail on a correct destination.
+- The machine-wide instance lock detects a lock held by another user even when the lock file is not
+  writable by us (read-only `flock` retry) instead of silently using a different lock file.
+- Resume removes leftover `.slm-part-*` temporaries when reusing a verified component.
+- Journal reads are capped at 4 MiB; VDF `\x` escapes require exactly two hex digits;
+  `recover --resume` failures during execution exit with code 3 and print the journal path.
+
 ## 0.2.0 — 2026-11-12
 
 - The main window remembers its size and position across launches.

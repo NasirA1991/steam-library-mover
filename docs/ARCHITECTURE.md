@@ -67,7 +67,7 @@ MoveExecutor::execute(plan, mounts, progress, cancel, pause, resumeJournal)
 ```
 
 The GUI scans and plans on `QThread` workers and shows the result for explicit review. Batch planning
-reuses a planner thread per game with a cumulative reservation map. Execution uses one `MoveThread`
+starts a fresh planner thread per game with a cumulative reservation map. Execution uses one `MoveThread`
 at a time; pause is passed into the copy engine, and the VDF snapshot is refreshed between games
 because each move updates the library database.
 

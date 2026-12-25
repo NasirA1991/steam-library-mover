@@ -21,7 +21,7 @@ manifests and injectable mount tables. They do not need a writable real Steam li
 | `tst_fileops` | Descriptor-relative recursive deletion, symlink-swap resistance and file roots. |
 | `tst_instance_lock` | Machine-wide lock rejection and reuse after release. |
 | `tst_library` | `libraryfolders.vdf` loading, compatdata symlink resolution and app-map updates. |
-| `tst_mover` | End-to-end moves, prefixes, resume/repair, rollback, copy-time hash verification, parallel/sparse copies, atomic finalization, pause/cancel, NTFS, keep-source, batch VDF and pruned journals. |
+| `tst_mover` | End-to-end moves, prefixes, resume/repair, rollback (including the post-VDF-commit crash window and crafted-journal refusals), copy-time hash verification, parallel/sparse copies, atomic finalization, pause/cancel, NTFS and volatile-filesystem blockers, keep-source, batch VDF, journal/log file modes and pruned journals. |
 | `tst_doctor` | Compatdata states, safe symlink setup, non-empty-directory refusal and idempotent targets. |
 | `tst_scancache` | Scan-cache round-trip and isolated cache directories. |
 | `tst_health` | Stale lock/temp/orphan detection and quarantine renames. |

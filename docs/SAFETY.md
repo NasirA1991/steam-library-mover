@@ -76,9 +76,12 @@ cancelled operations are kept until Recovery resumes, rolls back or forgets them
 
 Rollback validates the journal operation id, destination paths and backup path, restores the VDF
 backup first, and only then removes destination components and the destination manifest. It does
-**not** delete source data. If restoring the VDF fails, no destination data is removed. Rollback is
-refused after the source manifest has been removed, as root, or while Steam/game processes are
-running.
+**not** delete source data. Destination components must lie inside the destination library — the only
+exception is a Proton prefix under the destination library's resolved `compatdata` target — and a
+component whose destination is also its source is refused. If restoring the VDF fails, no destination
+data is removed. Rollback is refused once the source manifest has been removed (the existence of the
+source manifest is the guard, so a crash between the VDF commit and the manifest removal can still be
+rolled back), as root, or while Steam/game processes are running.
 
 ## Keep-source backup mode
 
@@ -158,4 +161,5 @@ batch requirement (including the safety margin) before queueing.
 - xattrs, ACLs and file capabilities are not preserved. Sparse holes are copied by data extent when supported; unsupported filesystems fall back to a normal copy. Symlinks, modes and mtimes are preserved best-effort.
 - Flatpak builds cannot detect host Steam/Wine processes without a host-spawn permission; do not
   ship a Flatpak build without validating that path.
-- A network filesystem destination is refused; local block-backed filesystems only.
+- A network filesystem destination is refused; only local block-backed filesystems are
+accepted as destinations (tmpfs/ramfs/overlay are refused, not just warned about).

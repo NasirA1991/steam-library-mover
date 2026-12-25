@@ -155,7 +155,7 @@ The plan and move refuse to run as root. A move also refuses if Steam is running
 | `0` | Command completed successfully. |
 | `1` | Usage error, invalid option, scan failure, missing operation, or another command error. |
 | `2` | Safety refusal: plan blockers, missing `--yes`, or Steam running when it must be closed. |
-| `3` | The move started but failed during execution. Inspect the printed journal path and use `recover --list`. |
+| `3` | The move (or a `recover --resume`) started but failed during execution. The journal path is printed; use `recover --list`. |
 
 Exit code `2` is a safety refusal, not a crash. `health` uses `1` when `--apply` is requested without
 `--yes`; it does not use `2` for that case.
