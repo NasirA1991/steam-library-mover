@@ -2679,6 +2679,11 @@ void MainWindow::showRecovery()
         progress.setAutoReset(false);
         progress.setMinimumDuration(0);
         progress.setValue(0);
+        // The resume runs synchronously here, so keep the dialog's action
+        // buttons disabled and do not deliver user input while pumping events:
+        // otherwise a second Resume/Roll back/Forget click could re-enter the
+        // executor on the same journal and paths mid-copy.
+        buttons->setEnabled(false);
         slm::MoveExecutor executor;
         const slm::MoveResult result = executor.resumeOperation(
             operation, mounts,
@@ -2689,10 +2694,11 @@ void MainWindow::showRecovery()
                 progress.setLabelText(update.message.isEmpty()
                                           ? slm::phaseName(update.phase)
                                           : update.message);
-                QCoreApplication::processEvents();
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             },
             [&]() { return progress.wasCanceled(); });
         progress.close();
+        buttons->setEnabled(true);
         if (!result.ok) {
             QMessageBox::critical(&dialog, result.cancelled ? QStringLiteral("Resume cancelled")
                                                             : QStringLiteral("Resume failed"),
