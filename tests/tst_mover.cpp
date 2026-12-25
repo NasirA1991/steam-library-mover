@@ -51,6 +51,7 @@ private slots:
     void rollbackRefusesSourceDestinationPrefix();
     void rollbackRefusesDestinationOutsideLibraryUnderRoot();
     void resumeAllowsPrefixUnderSteamRoot();
+    void journalAndLogFilesArePrivate();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -937,6 +938,37 @@ void MoverTest::resumeAllowsPrefixUnderSteamRoot()
     QVERIFY(!operations.isEmpty());
     QString reason;
     QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+}
+
+// SAFETY.md and docs/CLI.md promise journal and log files are mode 0600.
+void MoverTest::journalAndLogFilesArePrivate()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts, {}, []() { return true; });
+    QVERIFY(result.cancelled);
+    QVERIFY(!result.journalPath.isEmpty());
+    QVERIFY(!result.logPath.isEmpty());
+
+    struct stat st {};
+    QVERIFY(::stat(QFile::encodeName(result.journalPath).constData(), &st) == 0);
+    QCOMPARE(st.st_mode & 0777, 0600);
+    QVERIFY(::stat(QFile::encodeName(result.logPath).constData(), &st) == 0);
+    QCOMPARE(st.st_mode & 0777, 0600);
 }
 
 void MoverTest::revalidateRejectsChangedMount()
