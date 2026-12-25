@@ -3,6 +3,7 @@
 
 #include "copyengine.h"
 #include "fileops.h"
+#include "filetree.h"
 #include "journal.h"
 #include "library.h"
 #include "mountinfo.h"
@@ -96,6 +97,27 @@ bool isDirectoryNoFollow(const QString &path)
     if (::lstat(QFile::encodeName(path).constData(), &st) != 0)
         return false;
     return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+}
+
+// Remove leftover .slm-part-*/.slm-link-* temporaries from an interrupted copy
+// once the component verifies clean (verification ignores them, so they would
+// otherwise stay in the destination tree forever).
+void removeStrayTempFiles(const QString &root, Logger &logger)
+{
+    const FileTree tree = FileTree::scan(root);
+    if (!tree.ok)
+        return;
+    for (const FileEntry &entry : tree.entries) {
+        if (entry.type != FileEntryType::File)
+            continue;
+        const QString name = QFileInfo(entry.relativePath).fileName();
+        if (!name.startsWith(QStringLiteral(".slm-part-"))
+            && !name.startsWith(QStringLiteral(".slm-link-")))
+            continue;
+        const QString path = root + QLatin1Char('/') + entry.relativePath;
+        if (::unlink(QFile::encodeName(path).constData()) == 0)
+            logger.write(QStringLiteral("Removed stray temporary file %1").arg(path));
+    }
 }
 
 // Resolve where a library's compatdata actually lives: the symlink target for
@@ -478,6 +500,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             if (verifyComponent(&verifyError)) {
                 logger.write(QStringLiteral("Resume: reusing verified %1 at %2")
                                  .arg(componentKindName(component.kind), component.destination));
+                removeStrayTempFiles(component.destination, logger);
                 offset += component.bytes;
                 notify(phase, QStringLiteral("Reused verified %1")
                                   .arg(componentKindName(component.kind)),
