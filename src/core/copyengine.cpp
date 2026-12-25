@@ -339,9 +339,12 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                     *bytesCopied += static_cast<qint64>(entry.size);
                     sparseCopied = true;
                 }
-            } else if (!supported && ok) {
-                // A filesystem may reject SEEK_DATA after the clone attempt.
-                // Remove any extents written before falling back to a normal copy.
+            } else if (ok) {
+                // The sparse path did not complete (unsupported, or it failed
+                // partway after writing some extents). Remove whatever was
+                // written and reset the hash before falling back to a normal
+                // copy, otherwise the cached source hash would contain stale
+                // extents and full verification would fail on a correct copy.
                 (void)::ftruncate(output, 0);
                 (void)::lseek(output, 0, SEEK_SET);
                 sourceHash.reset();
