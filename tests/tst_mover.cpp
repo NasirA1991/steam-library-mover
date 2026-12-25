@@ -47,6 +47,7 @@ private slots:
     void rollbackRejectsUnsafeJournal();
     void prefixMoveToRealDirectory();
     void cancelAndRollback();
+    void rollbackAfterVdfCommitWhileSourceManifestExists();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -717,6 +718,78 @@ void MoverTest::cancelAndRollback()
     QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
     QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// Crash/power-loss window: libraryfolders.vdf was committed but the source
+// manifest is still on disk (phase RemovingSourceManifest). SAFETY.md says
+// rollback must be possible exactly while the source manifest still exists.
+void MoverTest::rollbackAfterVdfCommitWhileSourceManifestExists()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat"),
+                                QByteArray("source data")));
+    QVERIFY(testutil::writeFile(destLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat"),
+                                QByteArray("dest data")));
+    QVERIFY(testutil::writeFile(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("dest manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("commit-crash-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::RemovingSourceManifest));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Game)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/common/Test Game")},
+                    {QStringLiteral("destination"), destLibrary + QStringLiteral("/steamapps/common/Test Game")}},
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Manifest)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")},
+                    {QStringLiteral("destination"), destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")}},
+    });
+
+    QVERIFY2(MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    // Source stays authoritative and untouched; destination copy is removed;
+    // the VDF backup is restored.
+    QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat")));
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QCOMPARE(testutil::readFile(vdfPath), QByteArray("vdf-original"));
+
+    // Same phase, but the source manifest is gone: rollback must still refuse.
+    QVERIFY(QFile::remove(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    journal.insert(QStringLiteral("opId"), QStringLiteral("commit-crash-op2"));
+    journal.insert(QStringLiteral("backupDir"), JournalStore::backupDir(QStringLiteral("commit-crash-op2")));
+    QVERIFY(QDir().mkpath(JournalStore::backupDir(QStringLiteral("commit-crash-op2"))));
+    QVERIFY(testutil::writeFile(JournalStore::backupDir(QStringLiteral("commit-crash-op2"))
+                                    + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+    QVERIFY(!MoveExecutor::rollbackOperation(journal, &error));
+    QVERIFY(error.contains(QStringLiteral("source manifest")));
 }
 
 void MoverTest::revalidateRejectsChangedMount()

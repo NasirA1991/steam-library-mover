@@ -962,9 +962,13 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
         return false;
     }
 
+    // Rollback is allowed exactly while the source manifest still exists; the
+    // phase alone is not a safe guard, because a crash between the VDF commit
+    // and the manifest removal leaves phase "Removing source manifest" with the
+    // source manifest still on disk (docs/SAFETY.md: roll back if the source
+    // manifest still exists). The existence check below is the real guard.
     const QString phase = journal.value(QStringLiteral("phase")).toString();
-    if (phase == phaseName(Phase::RemovingSourceManifest)
-        || phase == phaseName(Phase::RemovingSourcePayload) || phase == phaseName(Phase::Done)) {
+    if (phase == phaseName(Phase::RemovingSourcePayload) || phase == phaseName(Phase::Done)) {
         if (error)
             *error = QStringLiteral("The source manifest was already removed; automatic rollback is not safe.");
         return false;
