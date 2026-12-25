@@ -91,7 +91,6 @@ private:
     void updateDetails();
     void updateSummary();
     void startScan();
-    void beginPlanning(const QVector<quint32> &appIds, const QString &destination);
     void planNextGame();
     void showBatchReview();
     void startMoveQueue(const QVector<slm::MovePlan> &plans);

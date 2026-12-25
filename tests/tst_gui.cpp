@@ -233,7 +233,7 @@ void GuiTest::dragDropTarget()
 
     QMimeData mime;
     mime.setData("application/x-steam-library-mover-appids", "12345,67890");
-    const QPoint pos = list.visualItemRect(item).center();
+    const QPointF pos = list.visualItemRect(item).center();
     QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(list.viewport(), &enter);
     QDragMoveEvent move(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
