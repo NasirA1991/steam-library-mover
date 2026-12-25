@@ -48,6 +48,7 @@ private slots:
     void prefixMoveToRealDirectory();
     void cancelAndRollback();
     void rollbackAfterVdfCommitWhileSourceManifestExists();
+    void rollbackRefusesSourceDestinationPrefix();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -790,6 +791,56 @@ void MoverTest::rollbackAfterVdfCommitWhileSourceManifestExists()
                                 QByteArray("vdf-original")));
     QVERIFY(!MoveExecutor::rollbackOperation(journal, &error));
     QVERIFY(error.contains(QStringLiteral("source manifest")));
+}
+
+// A malformed journal must never make rollback delete a component whose
+// destination is also its source (e.g. a shared Proton prefix).
+void MoverTest::rollbackRefusesSourceDestinationPrefix()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const QString sharedPrefix = steamRoot + QStringLiteral("/steamapps/compatdata/12345");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sharedPrefix + QStringLiteral("/pfx")));
+    QVERIFY(testutil::writeFile(sharedPrefix + QStringLiteral("/pfx/system.reg"), QByteArray("prefix")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("prefix-self-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::CopyingAux));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Prefix)},
+                    {QStringLiteral("source"), sharedPrefix},
+                    {QStringLiteral("destination"), sharedPrefix}, // crafted: self-referential
+                    {QStringLiteral("skip"), false}},
+    });
+
+    QVERIFY2(!MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    QVERIFY(error.contains(QStringLiteral("source"), Qt::CaseInsensitive));
+    QVERIFY(QFileInfo::exists(sharedPrefix + QStringLiteral("/pfx/system.reg")));
 }
 
 void MoverTest::revalidateRejectsChangedMount()

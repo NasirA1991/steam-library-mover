@@ -940,6 +940,19 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
                 *error = QStringLiteral("Refusing rollback: journal path escapes the destination/Steam root");
             return false;
         }
+        // A non-skipped component whose destination is also its source (e.g. a
+        // shared Proton prefix in a crafted or malformed journal) must never be
+        // removed: rollback only ever deletes destination copies. Skipped
+        // components are never removed, so they are exempt (a shared prefix
+        // legitimately has source == destination with skip = true).
+        if (!component.value(QStringLiteral("skip")).toBool()
+            && !source.isEmpty() && !destination.isEmpty()
+            && canonicalOrAbsolute(source) == canonicalOrAbsolute(destination)) {
+            if (error)
+                *error = QStringLiteral("Refusing rollback: journal component destination is also its source: %1")
+                             .arg(destination);
+            return false;
+        }
         if (kind == static_cast<int>(ComponentKind::Prefix)) {
             if (!source.isEmpty())
                 prefixes.append(source);
