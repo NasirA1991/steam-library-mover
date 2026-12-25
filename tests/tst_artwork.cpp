@@ -14,6 +14,7 @@ private slots:
     void cacheHitEmitsReady();
     void localArtworkEmitsReady();
     void disabledProviderDoesNothing();
+    void envVarOverridesSetEnabled();
 };
 
 void ArtworkTest::cacheHitEmitsReady()
@@ -64,6 +65,23 @@ void ArtworkTest::disabledProviderDoesNothing()
     QVERIFY(!provider.isEnabled());
     QSignalSpy spy(&provider, &ArtworkProvider::artworkReady);
     provider.request(44);
+    QCOMPARE(spy.count(), 0);
+    qunsetenv("SLM_DISABLE_ARTWORK");
+}
+
+// SLM_DISABLE_ARTWORK must stay authoritative even when the settings dialog
+// (default: enabled) calls setEnabled(true) on every scan.
+void ArtworkTest::envVarOverridesSetEnabled()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_ARTWORK_DIR", temp.path().toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    ArtworkProvider provider;
+    provider.setEnabled(true); // what MainWindow does with the default-true setting
+    QVERIFY(!provider.isEnabled());
+    QSignalSpy spy(&provider, &ArtworkProvider::artworkReady);
+    provider.request(45);
     QCOMPARE(spy.count(), 0);
     qunsetenv("SLM_DISABLE_ARTWORK");
 }

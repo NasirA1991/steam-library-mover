@@ -51,6 +51,10 @@ ArtworkProvider::ArtworkProvider(QObject *parent)
 
 void ArtworkProvider::setEnabled(bool enabled)
 {
+    // SLM_DISABLE_ARTWORK is an explicit "keep the app fully local" switch and
+    // must stay authoritative over the persisted setting (README, Privacy).
+    if (qEnvironmentVariableIsSet("SLM_DISABLE_ARTWORK"))
+        enabled = false;
     if (m_enabled == enabled)
         return;
     m_enabled = enabled;
