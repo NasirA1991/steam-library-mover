@@ -49,6 +49,8 @@ private slots:
     void cancelAndRollback();
     void rollbackAfterVdfCommitWhileSourceManifestExists();
     void rollbackRefusesSourceDestinationPrefix();
+    void rollbackRefusesDestinationOutsideLibraryUnderRoot();
+    void resumeAllowsPrefixUnderSteamRoot();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -841,6 +843,100 @@ void MoverTest::rollbackRefusesSourceDestinationPrefix()
     QVERIFY2(!MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
     QVERIFY(error.contains(QStringLiteral("source"), Qt::CaseInsensitive));
     QVERIFY(QFileInfo::exists(sharedPrefix + QStringLiteral("/pfx/system.reg")));
+}
+
+// A crafted journal must not make rollback delete anything outside the
+// destination library, even under the Steam root (e.g. <root>/steamapps).
+void MoverTest::rollbackRefusesDestinationOutsideLibraryUnderRoot()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps/common")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(testutil::writeFile(steamRoot + QStringLiteral("/steamapps/common/keep.dat"),
+                                QByteArray("do not delete")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("root-escape-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::CopyingGame));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Game)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/common/Test Game")},
+                    {QStringLiteral("destination"), steamRoot + QStringLiteral("/steamapps/common")}},
+    });
+
+    QVERIFY2(!MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    QVERIFY(QFileInfo::exists(steamRoot + QStringLiteral("/steamapps/common/keep.dat")));
+}
+
+// Moving a Proton game into a library whose compatdata is a symlink to the
+// shared root compatdata legitimately puts the prefix destination under the
+// Steam root (outside the destination library). Resume must accept that.
+void MoverTest::resumeAllowsPrefixUnderSteamRoot()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    // Source library gets its own real compatdata with a prefix; the shared
+    // root compatdata no longer has one, so the prefix must actually move.
+    QVERIFY(QFile::remove(sourceLibrary + QStringLiteral("/steamapps/compatdata")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx/system.reg"),
+                                QByteArray("prefix")));
+    QVERIFY(QFile::remove(steamRoot + QStringLiteral("/steamapps/compatdata/12345/pfx/system.reg")));
+    QVERIFY(::rmdir(QFile::encodeName(steamRoot + QStringLiteral("/steamapps/compatdata/12345/pfx")).constData()) == 0);
+    QVERIFY(::rmdir(QFile::encodeName(steamRoot + QStringLiteral("/steamapps/compatdata/12345")).constData()) == 0);
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                ? QString()
+                                                : plan.blockers().first().detail));
+    const Component *prefix = plan.findComponent(ComponentKind::Prefix);
+    QVERIFY(prefix);
+    QVERIFY(!prefix->skip);
+    QVERIFY(prefix->destination.startsWith(steamRoot));
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts, {}, []() { return true; });
+    QVERIFY(result.cancelled);
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
 }
 
 void MoverTest::revalidateRejectsChangedMount()
