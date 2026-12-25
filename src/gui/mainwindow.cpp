@@ -1878,6 +1878,7 @@ void MainWindow::startNextMove()
         destLibrary ? ui::driveDisplayName(*destLibrary) : plan.destLibraryPath,
         plan.game.artworkPath);
 
+    m_commitStarted = false;
     auto *thread = new MoveThread(plan, m_mounts, this);
     m_moveThread = thread;
     connect(thread, &MoveThread::progressChanged, this, &MainWindow::onMoveProgress);
@@ -1924,6 +1925,17 @@ void MainWindow::onMoveProgress(const slm::MoveProgress &progress)
             m_moveThread->resume();
     }
     m_moveProgress->setPauseEnabled(!commitPhase);
+    // From WritingManifest on, the executor intentionally ignores cancel;
+    // say so instead of implying the move can still be stopped.
+    const bool commitStarted = progress.phase == slm::Phase::WritingManifest
+        || progress.phase == slm::Phase::UpdatingVdf
+        || progress.phase == slm::Phase::RemovingSourceManifest
+        || progress.phase == slm::Phase::RemovingSourcePayload
+        || progress.phase == slm::Phase::Done;
+    if (commitStarted) {
+        m_commitStarted = true;
+        m_moveProgress->setCommitStarted();
+    }
 }
 
 void MainWindow::onMoveFinished(const slm::MoveResult &result)
@@ -1985,9 +1997,12 @@ void MainWindow::onCancelQueueRequested()
     m_queueCancelled = true;
     if (m_moveThread) {
         m_moveThread->cancel();
-        if (m_moveProgress)
-            m_moveProgress->setQueueMessage(
-                QStringLiteral("Cancelling safely — source files are kept until the commit starts."));
+        if (m_moveProgress) {
+            m_moveProgress->setQueueMessage(m_commitStarted
+                ? QStringLiteral("The commit has started, so the current game will finish; "
+                                "remaining games in the queue are cancelled.")
+                : QStringLiteral("Cancelling safely — source files are kept until the commit starts."));
+        }
     } else {
         finishMoveQueue(QStringLiteral("Queue cancelled"));
     }

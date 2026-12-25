@@ -168,6 +168,7 @@ private:
     quint64 m_queueBaseBytes = 0;
     bool m_queueCancelled = false;
     bool m_queueFinished = false;
+    bool m_commitStarted = false;
     QString m_batchStopReason;
 
     struct GameSizes
