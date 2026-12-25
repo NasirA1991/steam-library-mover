@@ -1831,7 +1831,14 @@ void MainWindow::startMoveQueue(const QVector<slm::MovePlan> &plans)
     m_batchStopReason.clear();
 
     m_sleepInhibitor = std::make_unique<SleepInhibitor>();
-    m_sleepInhibitor->inhibit(QStringLiteral("Moving Steam games"));
+    if (!m_sleepInhibitor->inhibit(QStringLiteral("Moving Steam games"))) {
+        // Not fatal, but the user should know the system may suspend mid-move.
+        QMessageBox::warning(this, QStringLiteral("Sleep inhibition unavailable"),
+                             QStringLiteral("Could not acquire a sleep inhibitor: %1\n\n"
+                                            "The move will continue, but the system may suspend "
+                                            "while copying. Consider keeping the machine awake.")
+                                 .arg(m_sleepInhibitor->error()));
+    }
 
     m_moveProgress = new MoveProgressDialog(plans.size(), this);
     connect(m_moveProgress, &MoveProgressDialog::pauseToggled, this,
