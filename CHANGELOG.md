@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-26
 
 - Restoring a saved non-default sort mode no longer crashes the window during startup; the sort
   selector is restored without firing its change handler before the destination widgets exist.

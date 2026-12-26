@@ -60,7 +60,7 @@ options through a pipe with: curl ... | bash -s -- --user
 Options:
   --user             Per-user install (AppImage or source). No sudo.
   --method METHOD    auto, aur, appimage, or source (default: auto)
-  --version VERSION  Pin a release, e.g. v0.2.0 (default: latest)
+  --version VERSION  Pin a release, e.g. v0.2.1 (default: latest)
   --yes              Skip the confirmation prompt
   --dry-run          Print the commands without running them
   --uninstall        Undo the method recorded by a previous get.sh install
