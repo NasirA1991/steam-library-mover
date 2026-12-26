@@ -40,6 +40,9 @@
   overwriting the saved preference.
 - Library Health scanning/quarantine and the NTFS Doctor are documented as synchronous GUI-thread
   work.
+- The GUI batch-move test no longer hangs when the build or temporary directory is on
+  tmpfs/ramfs/overlay; tests can supply a deterministic mount table through
+  `SLM_MOUNTINFO_FILE`.
 
 ## 0.2.0 — 2026-11-12
 

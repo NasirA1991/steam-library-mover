@@ -189,6 +189,7 @@ steam-library-mover-cli plan --appid 346010 --to /mnt/games/SteamLibrary --json 
 | `SLM_ARTWORK_DIR` | Local box-art cache directory (GUI). |
 | `SLM_DISABLE_ARTWORK` | Disable box-art downloads (GUI). |
 | `SLM_THEME` | `system`, `light` or `dark` for the current GUI run. |
+| `SLM_MOUNTINFO_FILE` | Test/debug only: read the mount table from this file instead of `/proc/self/mountinfo`. |
 
 ## Files
 

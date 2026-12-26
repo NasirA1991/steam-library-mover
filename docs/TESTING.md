@@ -34,6 +34,11 @@ The GUI tests set `QT_QPA_PLATFORM=offscreen` and use temporary `SLM_STATE_DIR`,
 and `XDG_CONFIG_HOME` paths. Process detection is injected in tests so a running host Steam client does
 not make the suite flaky.
 
+Tests that need a deterministic filesystem layout can set `SLM_MOUNTINFO_FILE` to a file in
+`/proc/self/mountinfo` syntax; `MountTable::load()` reads it instead of the host mount table. The GUI
+move test uses this so its temporary destination is not misclassified when `TMPDIR` is tmpfs. This is
+a test/debug override only; do not set it for normal use.
+
 CI runs the GCC Debug and Clang Release suites on Ubuntu 24.04, plus an Arch Linux release build.
 Local results can differ from CI if the host has a different Qt patch release or a running Steam
 client; see the sandbox caveat below.
