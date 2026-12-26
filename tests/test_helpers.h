@@ -150,4 +150,24 @@ inline QString makeFixtureSteam(QTemporaryDir &temp, bool withPrefix = true,
     return steamRoot;
 }
 
+// Write a deterministic /proc/self/mountinfo replacement that reports `root`
+// as a persistent ext4 filesystem. Point SLM_MOUNTINFO_FILE at the returned
+// path so planner/executor tests do not depend on the filesystem type of the
+// machine's temporary directory (e.g. tmpfs, which the planner correctly
+// refuses as a move destination). Paths containing spaces are not supported.
+inline QString writeMountInfoFile(const QString &root)
+{
+    const QString path = QDir(root).absoluteFilePath(QStringLiteral("slm-mountinfo"));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return {};
+    const QByteArray line = QByteArrayLiteral("36 35 98:0 / ")
+        + QFile::encodeName(QDir(root).absolutePath())
+        + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-test rw\n");
+    if (file.write(line) != line.size())
+        return {};
+    file.close();
+    return path;
+}
+
 } // namespace testutil

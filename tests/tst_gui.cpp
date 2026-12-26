@@ -306,6 +306,13 @@ void GuiTest::batchMoveFlow()
     qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
     qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
     qputenv("SLM_DISABLE_ARTWORK", "1");
+    // The fixture lives under the machine's temporary directory, which may be
+    // tmpfs (Arch default, /dev/shm, ...). The planner correctly refuses
+    // tmpfs/overlay destinations, which would disable the transfer button and
+    // hang the modal review dialog below. Use a deterministic ext4 mount table.
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
 
     MainWindow window;
     window.show();
@@ -399,6 +406,9 @@ void GuiTest::batchMoveFlow()
     QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game 2/game.dat")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf")));
+    // The fake mount table goes away with the temporary directory; later tests
+    // must not try to load it.
+    qunsetenv("SLM_MOUNTINFO_FILE");
     window.close();
 }
 

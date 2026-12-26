@@ -15,6 +15,7 @@ private slots:
     void classify();
     void parseMountInfo();
     void longestPrefix();
+    void loadHonorsEnvOverride();
 };
 
 void MountInfoTest::decodeEscapes()
@@ -75,6 +76,28 @@ void MountInfoTest::longestPrefix()
     QCOMPARE(table.forPath(QStringLiteral("/mnt/games/ntfs/Library")).mountPoint,
              QStringLiteral("/mnt/games/ntfs"));
     QCOMPARE(table.forPath(QStringLiteral("/elsewhere")).mountPoint, QStringLiteral("/"));
+}
+
+// SLM_MOUNTINFO_FILE swaps the real /proc/self/mountinfo for a deterministic
+// file, so tests get a persistent ext4 mount regardless of the filesystem the
+// machine happens to use for its temporary directories.
+void MountInfoTest::loadHonorsEnvOverride()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString fake = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!fake.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", fake.toUtf8());
+    QString error;
+    const MountTable table = MountTable::load(&error);
+    qunsetenv("SLM_MOUNTINFO_FILE");
+    QVERIFY2(table.isValid(), qPrintable(error));
+    const MountInfo mount = table.forPath(temp.path() + QStringLiteral("/library"));
+    QCOMPARE(mount.mountPoint, QDir(temp.path()).absolutePath());
+    QCOMPARE(mount.fsType, QStringLiteral("ext4"));
+    QCOMPARE(mount.fsClass, FsClass::Posix);
+    QVERIFY(!mount.readOnly);
+    QVERIFY(mount.freeBytes > 0);
 }
 
 QTEST_GUILESS_MAIN(MountInfoTest)
