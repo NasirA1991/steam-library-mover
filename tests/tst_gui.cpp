@@ -235,9 +235,15 @@ void GuiTest::dragDropTarget()
     QMimeData mime;
     mime.setData("application/x-steam-library-mover-appids", "12345,67890");
     const QPointF pos = list.visualItemRect(item).center();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(list.viewport(), &enter);
     QDragMoveEvent move(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+#else
+    // Qt before 6.12 only provides the QPoint constructors.
+    QDragEnterEvent enter(pos.toPoint(), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QDragMoveEvent move(pos.toPoint(), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+#endif
+    QApplication::sendEvent(list.viewport(), &enter);
     QApplication::sendEvent(list.viewport(), &move);
     QDropEvent event(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(list.viewport(), &event);
