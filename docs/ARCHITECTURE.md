@@ -67,14 +67,17 @@ MoveExecutor::execute(plan, mounts, progress, cancel, pause, resumeJournal)
 ```
 
 The GUI scans and plans on `QThread` workers and shows the result for explicit review. Batch planning
-reuses a planner thread per game with a cumulative reservation map. Execution uses one `MoveThread`
+starts a fresh planner thread per game with a cumulative reservation map. Execution uses one `MoveThread`
 at a time; pause is passed into the copy engine, and the VDF snapshot is refreshed between games
 because each move updates the library database.
 
 The Steam banner polls process state asynchronously so the window does not block. Review and quit
 actions use the cached result, while the planner and executor always re-check processes on their
-worker threads. Recovery resume is currently run synchronously from the Recovery dialog with a modal
-progress dialog; normal scan, plan and move work does not block the GUI event loop.
+worker threads. Recovery resume is run synchronously from the Recovery dialog with a modal progress
+dialog; Library Health scanning/quarantine and the NTFS Doctor also run on the GUI thread, so those
+actions can temporarily block the interface on large libraries. Normal scan, plan and move work does
+not block the GUI event loop. Sleep inhibition uses short-timeout blocking D-Bus calls, so a hung
+system bus can delay a move's start or finish by up to a few seconds.
 
 A small `ArtworkProvider` fills missing box art asynchronously from Steam's public static CDN after
 checking the local Steam `librarycache`, and stores it under the XDG cache directory. The UI displays

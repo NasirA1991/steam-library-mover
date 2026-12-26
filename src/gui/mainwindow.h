@@ -91,7 +91,6 @@ private:
     void updateDetails();
     void updateSummary();
     void startScan();
-    void beginPlanning(const QVector<quint32> &appIds, const QString &destination);
     void planNextGame();
     void showBatchReview();
     void startMoveQueue(const QVector<slm::MovePlan> &plans);
@@ -168,6 +167,7 @@ private:
     quint64 m_queueBaseBytes = 0;
     bool m_queueCancelled = false;
     bool m_queueFinished = false;
+    bool m_commitStarted = false;
     QString m_batchStopReason;
 
     struct GameSizes

@@ -21,7 +21,7 @@ manifests and injectable mount tables. They do not need a writable real Steam li
 | `tst_fileops` | Descriptor-relative recursive deletion, symlink-swap resistance and file roots. |
 | `tst_instance_lock` | Machine-wide lock rejection and reuse after release. |
 | `tst_library` | `libraryfolders.vdf` loading, compatdata symlink resolution and app-map updates. |
-| `tst_mover` | End-to-end moves, prefixes, resume/repair, rollback, copy-time hash verification, parallel/sparse copies, atomic finalization, pause/cancel, NTFS, keep-source, batch VDF and pruned journals. |
+| `tst_mover` | End-to-end moves, prefixes, resume/repair, rollback (including the post-VDF-commit crash window and crafted-journal refusals), copy-time hash verification, parallel/sparse copies, atomic finalization, pause/cancel, NTFS and volatile-filesystem blockers, keep-source, batch VDF, journal/log file modes and pruned journals. |
 | `tst_doctor` | Compatdata states, safe symlink setup, non-empty-directory refusal and idempotent targets. |
 | `tst_scancache` | Scan-cache round-trip and isolated cache directories. |
 | `tst_health` | Stale lock/temp/orphan detection and quarantine renames. |
@@ -33,6 +33,11 @@ manifests and injectable mount tables. They do not need a writable real Steam li
 The GUI tests set `QT_QPA_PLATFORM=offscreen` and use temporary `SLM_STATE_DIR`, `SLM_CACHE_DIR`
 and `XDG_CONFIG_HOME` paths. Process detection is injected in tests so a running host Steam client does
 not make the suite flaky.
+
+Tests that need a deterministic filesystem layout can set `SLM_MOUNTINFO_FILE` to a file in
+`/proc/self/mountinfo` syntax; `MountTable::load()` reads it instead of the host mount table. The GUI
+move test uses this so its temporary destination is not misclassified when `TMPDIR` is tmpfs. This is
+a test/debug override only; do not set it for normal use.
 
 CI runs the GCC Debug and Clang Release suites on Ubuntu 24.04, plus an Arch Linux release build.
 Local results can differ from CI if the host has a different Qt patch release or a running Steam

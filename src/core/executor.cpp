@@ -3,6 +3,7 @@
 
 #include "copyengine.h"
 #include "fileops.h"
+#include "filetree.h"
 #include "journal.h"
 #include "library.h"
 #include "mountinfo.h"
@@ -96,6 +97,41 @@ bool isDirectoryNoFollow(const QString &path)
     if (::lstat(QFile::encodeName(path).constData(), &st) != 0)
         return false;
     return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+}
+
+// Remove leftover .slm-part-*/.slm-link-* temporaries from an interrupted copy
+// once the component verifies clean (verification ignores them, so they would
+// otherwise stay in the destination tree forever).
+void removeStrayTempFiles(const QString &root, Logger &logger)
+{
+    const FileTree tree = FileTree::scan(root);
+    if (!tree.ok)
+        return;
+    for (const FileEntry &entry : tree.entries) {
+        if (entry.type != FileEntryType::File)
+            continue;
+        const QString name = QFileInfo(entry.relativePath).fileName();
+        if (!name.startsWith(QStringLiteral(".slm-part-"))
+            && !name.startsWith(QStringLiteral(".slm-link-")))
+            continue;
+        const QString path = root + QLatin1Char('/') + entry.relativePath;
+        if (::unlink(QFile::encodeName(path).constData()) == 0)
+            logger.write(QStringLiteral("Removed stray temporary file %1").arg(path));
+    }
+}
+
+// Resolve where a library's compatdata actually lives: the symlink target for
+// a linked library, or the real directory. Prefix destinations legitimately
+// live under this path even when it is outside the library itself.
+QString resolvedCompatDataTarget(const QString &libraryPath)
+{
+    const QString compatPath = joinPath(libraryPath, QStringLiteral("steamapps/compatdata"));
+    struct stat st {};
+    if (::lstat(QFile::encodeName(compatPath).constData(), &st) != 0)
+        return {};
+    if (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))
+        return canonicalOrAbsolute(compatPath);
+    return {};
 }
 
 bool removeSourcePayload(const QString &path, quint32 appId, const QString &destination,
@@ -464,6 +500,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             if (verifyComponent(&verifyError)) {
                 logger.write(QStringLiteral("Resume: reusing verified %1 at %2")
                                  .arg(componentKindName(component.kind), component.destination));
+                removeStrayTempFiles(component.destination, logger);
                 offset += component.bytes;
                 notify(phase, QStringLiteral("Reused verified %1")
                                   .arg(componentKindName(component.kind)),
@@ -799,18 +836,25 @@ bool MoveExecutor::canResume(const QJsonObject &journal, QString *reason)
     const QString steamRoot = QFileInfo(QFileInfo(plan.libraryFoldersPath).absolutePath()).absolutePath();
     const QString allowedLibrary = canonicalOrAbsolute(plan.destLibraryPath);
     const QString allowedRoot = canonicalOrAbsolute(steamRoot);
+    const QString allowedPrefixRoot = resolvedCompatDataTarget(plan.destLibraryPath);
     for (const Component &component : plan.components) {
         if (component.skip)
             continue;
         const QString destination = canonicalOrAbsolute(component.destination);
         const bool inDestination = pathIsWithin(destination, allowedLibrary);
         // A shared Proton prefix may intentionally stay at its source path under
-        // the Steam root. Every other component must live in the destination
-        // library; "somewhere under the Steam root" is not specific enough.
+        // the Steam root. A moved prefix legitimately lands under the
+        // destination library's resolved compatdata target, which can be
+        // outside the library itself (shared compatdata symlink). Every other
+        // component must live in the destination library; "somewhere under the
+        // Steam root" is not specific enough.
         const bool sharedPrefix = component.kind == ComponentKind::Prefix
             && destination == canonicalOrAbsolute(component.source);
+        const bool prefixInCompatTarget = component.kind == ComponentKind::Prefix
+            && !allowedPrefixRoot.isEmpty() && pathIsWithin(destination, allowedPrefixRoot);
         if (!inDestination
-            && !(sharedPrefix && pathIsWithin(destination, allowedRoot))) {
+            && !(sharedPrefix && pathIsWithin(destination, allowedRoot))
+            && !prefixInCompatTarget) {
             return no(QStringLiteral("A journal destination escapes the destination library"));
         }
         if (component.kind == ComponentKind::Manifest && QFileInfo::exists(component.destination))
@@ -911,20 +955,27 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
             *error = QStringLiteral("Refusing rollback: malformed journal paths");
         return false;
     }
-    const QString steamRoot = QFileInfo(QFileInfo(vdf).absolutePath()).absolutePath();
     const QString allowedLibrary = canonicalOrAbsolute(destinationLibrary);
-    const QString allowedRoot = canonicalOrAbsolute(steamRoot);
-    if (allowedLibrary.isEmpty() || allowedRoot.isEmpty()) {
+    if (allowedLibrary.isEmpty()) {
         if (error)
             *error = QStringLiteral("Refusing rollback: cannot resolve journal paths");
         return false;
     }
 
-    const auto allowedPath = [&](const QString &path) {
+    // Destinations must stay inside the destination library. The only
+    // exception is a Proton prefix, which may live under the destination
+    // library's resolved compatdata target (shared compatdata symlink). Paths
+    // merely "under the Steam root" are not specific enough: a crafted journal
+    // must not be able to make rollback delete e.g. <root>/steamapps.
+    const QString allowedPrefixRoot = resolvedCompatDataTarget(destinationLibrary);
+    const auto allowedPath = [&](const QString &path, bool isPrefix) {
         if (path.isEmpty())
             return false;
         const QString canonical = canonicalOrAbsolute(path);
-        return pathIsWithin(canonical, allowedLibrary) || pathIsWithin(canonical, allowedRoot);
+        if (pathIsWithin(canonical, allowedLibrary))
+            return true;
+        return isPrefix && !allowedPrefixRoot.isEmpty()
+            && pathIsWithin(canonical, allowedPrefixRoot);
     };
 
     QStringList prefixes;
@@ -935,9 +986,23 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
         const int kind = component.value(QStringLiteral("kind")).toInt();
         const QString source = component.value(QStringLiteral("source")).toString();
         const QString destination = component.value(QStringLiteral("destination")).toString();
-        if (!destination.isEmpty() && !allowedPath(destination)) {
+        // A non-skipped component whose destination is also its source (e.g. a
+        // shared Proton prefix in a crafted or malformed journal) must never be
+        // removed: rollback only ever deletes destination copies. Skipped
+        // components are never removed, so they are exempt (a shared prefix
+        // legitimately has source == destination with skip = true).
+        if (!component.value(QStringLiteral("skip")).toBool()
+            && !source.isEmpty() && !destination.isEmpty()
+            && canonicalOrAbsolute(source) == canonicalOrAbsolute(destination)) {
             if (error)
-                *error = QStringLiteral("Refusing rollback: journal path escapes the destination/Steam root");
+                *error = QStringLiteral("Refusing rollback: journal component destination is also its source: %1")
+                             .arg(destination);
+            return false;
+        }
+        if (!destination.isEmpty()
+            && !allowedPath(destination, kind == static_cast<int>(ComponentKind::Prefix))) {
+            if (error)
+                *error = QStringLiteral("Refusing rollback: journal path escapes the destination library/compatdata");
             return false;
         }
         if (kind == static_cast<int>(ComponentKind::Prefix)) {
@@ -962,9 +1027,13 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
         return false;
     }
 
+    // Rollback is allowed exactly while the source manifest still exists; the
+    // phase alone is not a safe guard, because a crash between the VDF commit
+    // and the manifest removal leaves phase "Removing source manifest" with the
+    // source manifest still on disk (docs/SAFETY.md: roll back if the source
+    // manifest still exists). The existence check below is the real guard.
     const QString phase = journal.value(QStringLiteral("phase")).toString();
-    if (phase == phaseName(Phase::RemovingSourceManifest)
-        || phase == phaseName(Phase::RemovingSourcePayload) || phase == phaseName(Phase::Done)) {
+    if (phase == phaseName(Phase::RemovingSourcePayload) || phase == phaseName(Phase::Done)) {
         if (error)
             *error = QStringLiteral("The source manifest was already removed; automatic rollback is not safe.");
         return false;

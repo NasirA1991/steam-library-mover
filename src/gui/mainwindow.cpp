@@ -437,8 +437,13 @@ void MainWindow::buildUi()
         savedSettings.value(QStringLiteral("window/sortAscending"), true).toBool();
     m_model->setSort(static_cast<GameTableModel::SortMode>(savedSort), savedAscending);
     const int sortIndex = m_sortMode->findData(savedSort);
-    if (sortIndex >= 0)
+    if (sortIndex >= 0) {
+        // Do not emit currentIndexChanged yet: its slot calls
+        // onSelectionChanged(), which touches widgets (m_destination,
+        // m_summary, ...) that are created later in buildUi().
+        const QSignalBlocker blocker(m_sortMode);
         m_sortMode->setCurrentIndex(sortIndex);
+    }
     updateSortIndicator();
     connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             &MainWindow::onSelectionChanged);
@@ -1831,7 +1836,14 @@ void MainWindow::startMoveQueue(const QVector<slm::MovePlan> &plans)
     m_batchStopReason.clear();
 
     m_sleepInhibitor = std::make_unique<SleepInhibitor>();
-    m_sleepInhibitor->inhibit(QStringLiteral("Moving Steam games"));
+    if (!m_sleepInhibitor->inhibit(QStringLiteral("Moving Steam games"))) {
+        // Not fatal, but the user should know the system may suspend mid-move.
+        QMessageBox::warning(this, QStringLiteral("Sleep inhibition unavailable"),
+                             QStringLiteral("Could not acquire a sleep inhibitor: %1\n\n"
+                                            "The move will continue, but the system may suspend "
+                                            "while copying. Consider keeping the machine awake.")
+                                 .arg(m_sleepInhibitor->error()));
+    }
 
     m_moveProgress = new MoveProgressDialog(plans.size(), this);
     connect(m_moveProgress, &MoveProgressDialog::pauseToggled, this,
@@ -1878,6 +1890,7 @@ void MainWindow::startNextMove()
         destLibrary ? ui::driveDisplayName(*destLibrary) : plan.destLibraryPath,
         plan.game.artworkPath);
 
+    m_commitStarted = false;
     auto *thread = new MoveThread(plan, m_mounts, this);
     m_moveThread = thread;
     connect(thread, &MoveThread::progressChanged, this, &MainWindow::onMoveProgress);
@@ -1924,6 +1937,17 @@ void MainWindow::onMoveProgress(const slm::MoveProgress &progress)
             m_moveThread->resume();
     }
     m_moveProgress->setPauseEnabled(!commitPhase);
+    // From WritingManifest on, the executor intentionally ignores cancel;
+    // say so instead of implying the move can still be stopped.
+    const bool commitStarted = progress.phase == slm::Phase::WritingManifest
+        || progress.phase == slm::Phase::UpdatingVdf
+        || progress.phase == slm::Phase::RemovingSourceManifest
+        || progress.phase == slm::Phase::RemovingSourcePayload
+        || progress.phase == slm::Phase::Done;
+    if (commitStarted) {
+        m_commitStarted = true;
+        m_moveProgress->setCommitStarted();
+    }
 }
 
 void MainWindow::onMoveFinished(const slm::MoveResult &result)
@@ -1985,9 +2009,12 @@ void MainWindow::onCancelQueueRequested()
     m_queueCancelled = true;
     if (m_moveThread) {
         m_moveThread->cancel();
-        if (m_moveProgress)
-            m_moveProgress->setQueueMessage(
-                QStringLiteral("Cancelling safely — source files are kept until the commit starts."));
+        if (m_moveProgress) {
+            m_moveProgress->setQueueMessage(m_commitStarted
+                ? QStringLiteral("The commit has started, so the current game will finish; "
+                                "remaining games in the queue are cancelled.")
+                : QStringLiteral("Cancelling safely — source files are kept until the commit starts."));
+        }
     } else {
         finishMoveQueue(QStringLiteral("Queue cancelled"));
     }
@@ -2679,6 +2706,12 @@ void MainWindow::showRecovery()
         progress.setAutoReset(false);
         progress.setMinimumDuration(0);
         progress.setValue(0);
+        // The resume runs synchronously here; keep the recovery dialog's action
+        // buttons disabled so a second Resume/Roll back/Forget click cannot
+        // re-enter the executor on the same journal and paths mid-copy. The
+        // progress dialog is window-modal and its Cancel button must keep
+        // working, so do not suppress user input while pumping events.
+        buttons->setEnabled(false);
         slm::MoveExecutor executor;
         const slm::MoveResult result = executor.resumeOperation(
             operation, mounts,
@@ -2693,6 +2726,7 @@ void MainWindow::showRecovery()
             },
             [&]() { return progress.wasCanceled(); });
         progress.close();
+        buttons->setEnabled(true);
         if (!result.ok) {
             QMessageBox::critical(&dialog, result.cancelled ? QStringLiteral("Resume cancelled")
                                                             : QStringLiteral("Resume failed"),
@@ -2784,7 +2818,13 @@ void MainWindow::showSettings()
     workshop->setChecked(settings.value(QStringLiteral("components/workshop"), true).toBool());
     auto *artwork = new QCheckBox(
         QStringLiteral("Download missing box art from Steam's public CDN (cached locally)"), &dialog);
-    artwork->setChecked(settings.value(QStringLiteral("artwork/download"), true).toBool());
+    const bool artworkForcedOff = qEnvironmentVariableIsSet("SLM_DISABLE_ARTWORK");
+    artwork->setChecked(!artworkForcedOff
+                        && settings.value(QStringLiteral("artwork/download"), true).toBool());
+    if (artworkForcedOff) {
+        artwork->setEnabled(false);
+        artwork->setToolTip(QStringLiteral("Disabled by the SLM_DISABLE_ARTWORK environment variable."));
+    }
     layout->addWidget(verify);
     layout->addWidget(shader);
     layout->addWidget(workshop);
@@ -2809,7 +2849,8 @@ void MainWindow::showSettings()
         settings.setValue(QStringLiteral("verify/full"), verify->isChecked());
         settings.setValue(QStringLiteral("components/shadercache"), shader->isChecked());
         settings.setValue(QStringLiteral("components/workshop"), workshop->isChecked());
-        settings.setValue(QStringLiteral("artwork/download"), artwork->isChecked());
+        if (!artworkForcedOff)
+            settings.setValue(QStringLiteral("artwork/download"), artwork->isChecked());
         requestArtworkForScan();
     }
 }
@@ -2849,16 +2890,28 @@ void MainWindow::showAbout()
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_moveThread) {
-        if (QMessageBox::question(this, QStringLiteral("Move in progress"),
-                                  QStringLiteral("A move is running. Cancel it and close? The source data "
-                                                 "will not be removed, but a partial destination copy may "
-                                                 "remain."))
-            != QMessageBox::Yes) {
-            event->ignore();
-            return;
+        if (m_commitStarted) {
+            if (QMessageBox::question(this, QStringLiteral("Commit in progress"),
+                                      QStringLiteral("The final commit to Steam's library database has "
+                                                     "started. Cancelling is no longer possible; closing "
+                                                     "will wait for the current game to finish. Close now?"))
+                != QMessageBox::Yes) {
+                event->ignore();
+                return;
+            }
+            m_moveThread->wait();
+        } else {
+            if (QMessageBox::question(this, QStringLiteral("Move in progress"),
+                                      QStringLiteral("A move is running. Cancel it and close? The source data "
+                                                     "will not be removed, but a partial destination copy may "
+                                                     "remain."))
+                != QMessageBox::Yes) {
+                event->ignore();
+                return;
+            }
+            m_moveThread->cancel();
+            m_moveThread->wait();
         }
-        m_moveThread->cancel();
-        m_moveThread->wait();
     }
     if (m_scanThread)
         m_scanThread->wait();

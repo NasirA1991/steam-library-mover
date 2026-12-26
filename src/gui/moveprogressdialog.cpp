@@ -475,6 +475,19 @@ void MoveProgressDialog::setPauseEnabled(bool enabled)
     }
 }
 
+void MoveProgressDialog::setCommitStarted()
+{
+    if (m_finished || !m_cancelButton->isEnabled())
+        return;
+    m_cancelButton->setEnabled(false);
+    m_cancelButton->setText(QStringLiteral("Commit started — finishing"));
+    m_cancelButton->setToolTip(QStringLiteral("The Steam manifest commit has started; cancellation is "
+                                              "ignored from here so the library database cannot be "
+                                              "left half-updated. The current game will finish."));
+    m_status->setText(QStringLiteral("Committing the move to Steam's library database — cancel is "
+                                     "no longer possible at this stage."));
+}
+
 void MoveProgressDialog::finish()
 {
     m_finished = true;

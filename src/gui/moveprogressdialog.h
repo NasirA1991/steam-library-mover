@@ -26,6 +26,9 @@ public:
     bool isPaused() const { return m_paused; }
     void finish();
     void setPauseEnabled(bool enabled);
+    // Once the manifest commit has started the executor intentionally ignores
+    // cancel; reflect that in the UI instead of implying a safe cancel.
+    void setCommitStarted();
 
 signals:
     void pauseToggled(bool paused);

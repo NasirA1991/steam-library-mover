@@ -126,10 +126,17 @@ QVector<MountInfo> MountTable::parseMountInfo(const QByteArray &data, QString *e
 MountTable MountTable::load(QString *error)
 {
     MountTable table;
-    QFile file(QStringLiteral("/proc/self/mountinfo"));
+    // Test seam (like SLM_STEAM_ROOT/SLM_STATE_DIR): a deterministic mount
+    // table file makes tests independent of the filesystem the test machine
+    // happens to use for its temporary directories (e.g. tmpfs, where the
+    // planner correctly refuses moves).
+    const QString overridePath = qEnvironmentVariable("SLM_MOUNTINFO_FILE");
+    const QString path = overridePath.isEmpty() ? QStringLiteral("/proc/self/mountinfo")
+                                                : overridePath;
+    QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         if (error)
-            *error = QStringLiteral("Cannot read /proc/self/mountinfo: %1").arg(file.errorString());
+            *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
         return table;
     }
     const QByteArray data = file.readAll();

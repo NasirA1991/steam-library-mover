@@ -122,12 +122,22 @@ private:
                 value.append('"');
                 break;
             case 'x': {
+                // Exactly two hex digits; QByteArray::toInt would also accept
+                // signs and whitespace ("\x-1" parsed as byte 0xFF).
+                auto hexDigit = [](char c) -> int {
+                    if (c >= '0' && c <= '9')
+                        return c - '0';
+                    if (c >= 'a' && c <= 'f')
+                        return c - 'a' + 10;
+                    if (c >= 'A' && c <= 'F')
+                        return c - 'A' + 10;
+                    return -1;
+                };
                 if (m_pos + 1 < m_data.size()) {
-                    const QByteArray hex = m_data.mid(m_pos, 2);
-                    bool ok = false;
-                    const int number = hex.toInt(&ok, 16);
-                    if (ok) {
-                        value.append(static_cast<char>(number));
+                    const int hi = hexDigit(m_data.at(m_pos));
+                    const int lo = hexDigit(m_data.at(m_pos + 1));
+                    if (hi >= 0 && lo >= 0) {
+                        value.append(static_cast<char>(hi * 16 + lo));
                         m_pos += 2;
                         break;
                     }

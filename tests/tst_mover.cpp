@@ -47,6 +47,15 @@ private slots:
     void rollbackRejectsUnsafeJournal();
     void prefixMoveToRealDirectory();
     void cancelAndRollback();
+    void rollbackAfterVdfCommitWhileSourceManifestExists();
+    void rollbackRefusesSourceDestinationPrefix();
+    void rollbackRefusesDestinationOutsideLibraryUnderRoot();
+    void resumeAllowsPrefixUnderSteamRoot();
+    void journalAndLogFilesArePrivate();
+    void volatileDestinationBlocks();
+    void resumeReusesVerifiedAndRemovesStrayTempFiles();
+    void resumeReusesVerifiedAndRemovesLinkTempFiles();
+    void journalReadCapsHugeFiles();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -717,6 +726,410 @@ void MoverTest::cancelAndRollback()
     QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
     QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// Crash/power-loss window: libraryfolders.vdf was committed but the source
+// manifest is still on disk (phase RemovingSourceManifest). SAFETY.md says
+// rollback must be possible exactly while the source manifest still exists.
+void MoverTest::rollbackAfterVdfCommitWhileSourceManifestExists()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat"),
+                                QByteArray("source data")));
+    QVERIFY(testutil::writeFile(destLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat"),
+                                QByteArray("dest data")));
+    QVERIFY(testutil::writeFile(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("dest manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("commit-crash-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::RemovingSourceManifest));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Game)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/common/Test Game")},
+                    {QStringLiteral("destination"), destLibrary + QStringLiteral("/steamapps/common/Test Game")}},
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Manifest)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")},
+                    {QStringLiteral("destination"), destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")}},
+    });
+
+    QVERIFY2(MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    // Source stays authoritative and untouched; destination copy is removed;
+    // the VDF backup is restored.
+    QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/common/Test Game/game.dat")));
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game")));
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QCOMPARE(testutil::readFile(vdfPath), QByteArray("vdf-original"));
+
+    // Same phase, but the source manifest is gone: rollback must still refuse.
+    QVERIFY(QFile::remove(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    journal.insert(QStringLiteral("opId"), QStringLiteral("commit-crash-op2"));
+    journal.insert(QStringLiteral("backupDir"), JournalStore::backupDir(QStringLiteral("commit-crash-op2")));
+    QVERIFY(QDir().mkpath(JournalStore::backupDir(QStringLiteral("commit-crash-op2"))));
+    QVERIFY(testutil::writeFile(JournalStore::backupDir(QStringLiteral("commit-crash-op2"))
+                                    + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+    QVERIFY(!MoveExecutor::rollbackOperation(journal, &error));
+    QVERIFY(error.contains(QStringLiteral("source manifest")));
+}
+
+// A malformed journal must never make rollback delete a component whose
+// destination is also its source (e.g. a shared Proton prefix).
+void MoverTest::rollbackRefusesSourceDestinationPrefix()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const QString sharedPrefix = steamRoot + QStringLiteral("/steamapps/compatdata/12345");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(sharedPrefix + QStringLiteral("/pfx")));
+    QVERIFY(testutil::writeFile(sharedPrefix + QStringLiteral("/pfx/system.reg"), QByteArray("prefix")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("prefix-self-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::CopyingAux));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Prefix)},
+                    {QStringLiteral("source"), sharedPrefix},
+                    {QStringLiteral("destination"), sharedPrefix}, // crafted: self-referential
+                    {QStringLiteral("skip"), false}},
+    });
+
+    QVERIFY2(!MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    QVERIFY(error.contains(QStringLiteral("source"), Qt::CaseInsensitive));
+    QVERIFY(QFileInfo::exists(sharedPrefix + QStringLiteral("/pfx/system.reg")));
+}
+
+// A crafted journal must not make rollback delete anything outside the
+// destination library, even under the Steam root (e.g. <root>/steamapps).
+void MoverTest::rollbackRefusesDestinationOutsideLibraryUnderRoot()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+
+    const QString steamRoot = temp.path() + QStringLiteral("/steam");
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QVERIFY(QDir().mkpath(steamRoot + QStringLiteral("/steamapps/common")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(QDir().mkpath(destLibrary + QStringLiteral("/steamapps")));
+    QVERIFY(testutil::writeFile(steamRoot + QStringLiteral("/steamapps/common/keep.dat"),
+                                QByteArray("do not delete")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"),
+                                QByteArray("manifest")));
+    const QString vdfPath = steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf");
+    QVERIFY(testutil::writeFile(vdfPath, QByteArray("vdf-current")));
+
+    const QString opId = QStringLiteral("root-escape-op");
+    const QString backupDir = JournalStore::backupDir(opId);
+    QVERIFY(QDir().mkpath(backupDir));
+    QVERIFY(testutil::writeFile(backupDir + QStringLiteral("/libraryfolders.vdf"),
+                                QByteArray("vdf-original")));
+
+    QJsonObject journal;
+    journal.insert(QStringLiteral("opId"), opId);
+    journal.insert(QStringLiteral("state"), QStringLiteral("in-progress"));
+    journal.insert(QStringLiteral("phase"), phaseName(Phase::CopyingGame));
+    journal.insert(QStringLiteral("manifest"), sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    journal.insert(QStringLiteral("vdf"), vdfPath);
+    journal.insert(QStringLiteral("destinationLibrary"), destLibrary);
+    journal.insert(QStringLiteral("backupDir"), backupDir);
+    journal.insert(QStringLiteral("components"), QJsonArray{
+        QJsonObject{{QStringLiteral("kind"), static_cast<int>(ComponentKind::Game)},
+                    {QStringLiteral("source"), sourceLibrary + QStringLiteral("/steamapps/common/Test Game")},
+                    {QStringLiteral("destination"), steamRoot + QStringLiteral("/steamapps/common")}},
+    });
+
+    QVERIFY2(!MoveExecutor::rollbackOperation(journal, &error), qPrintable(error));
+    QVERIFY(QFileInfo::exists(steamRoot + QStringLiteral("/steamapps/common/keep.dat")));
+}
+
+// Moving a Proton game into a library whose compatdata is a symlink to the
+// shared root compatdata legitimately puts the prefix destination under the
+// Steam root (outside the destination library). Resume must accept that.
+void MoverTest::resumeAllowsPrefixUnderSteamRoot()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    // Source library gets its own real compatdata with a prefix; the shared
+    // root compatdata no longer has one, so the prefix must actually move.
+    QVERIFY(QFile::remove(sourceLibrary + QStringLiteral("/steamapps/compatdata")));
+    QVERIFY(QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx")));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx/system.reg"),
+                                QByteArray("prefix")));
+    QVERIFY(QFile::remove(steamRoot + QStringLiteral("/steamapps/compatdata/12345/pfx/system.reg")));
+    QVERIFY(::rmdir(QFile::encodeName(steamRoot + QStringLiteral("/steamapps/compatdata/12345/pfx")).constData()) == 0);
+    QVERIFY(::rmdir(QFile::encodeName(steamRoot + QStringLiteral("/steamapps/compatdata/12345")).constData()) == 0);
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                ? QString()
+                                                : plan.blockers().first().detail));
+    const Component *prefix = plan.findComponent(ComponentKind::Prefix);
+    QVERIFY(prefix);
+    QVERIFY(!prefix->skip);
+    QVERIFY(prefix->destination.startsWith(steamRoot));
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts, {}, []() { return true; });
+    QVERIFY(result.cancelled);
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+}
+
+// SAFETY.md and docs/CLI.md promise journal and log files are mode 0600.
+void MoverTest::journalAndLogFilesArePrivate()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts, {}, []() { return true; });
+    QVERIFY(result.cancelled);
+    QVERIFY(!result.journalPath.isEmpty());
+    QVERIFY(!result.logPath.isEmpty());
+
+    struct stat st {};
+    QVERIFY(::stat(QFile::encodeName(result.journalPath).constData(), &st) == 0);
+    QCOMPARE(st.st_mode & 0777, 0600);
+    QVERIFY(::stat(QFile::encodeName(result.logPath).constData(), &st) == 0);
+    QCOMPARE(st.st_mode & 0777, 0600);
+}
+
+// SAFETY.md: "A network filesystem destination is refused; local block-backed
+// filesystems only." tmpfs/ramfs/overlay are not block-backed and lose data on
+// reboot, so they must be blockers, not warnings.
+void MoverTest::volatileDestinationBlocks()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, QStringLiteral("tmpfs"), FsClass::Posix);
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY2(plan.hasBlocker(), qPrintable(QStringLiteral("tmpfs destination must be a blocker")));
+    bool found = false;
+    for (const Issue &issue : plan.issues) {
+        if (issue.code == QStringLiteral("volatile-filesystem"))
+            found = issue.isBlocker();
+    }
+    QVERIFY(found);
+}
+
+// A crash mid-copy leaves .slm-part-* temporaries in the destination. On
+// resume, once the component verifies, the strays must be removed instead of
+// being ignored forever.
+void MoverTest::resumeReusesVerifiedAndRemovesStrayTempFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    // Cancel right after the first component (the game) has been verified.
+    std::atomic_bool cancelAfterVerify{false};
+    MoveExecutor executor;
+    const MoveResult cancelled = executor.execute(
+        plan, mounts,
+        [&](const MoveProgress &p) {
+            if (p.phase == Phase::Verifying)
+                cancelAfterVerify.store(true);
+        },
+        [&]() { return cancelAfterVerify.load(); });
+    QVERIFY(cancelled.cancelled);
+
+    const QString destGame = destLibrary + QStringLiteral("/steamapps/common/Test Game");
+    QVERIFY(QFileInfo::exists(destGame + QStringLiteral("/game.dat")));
+    const QString stray = destGame + QStringLiteral("/.slm-part-999-stray");
+    QVERIFY(testutil::writeFile(stray, QByteArray("leftover")));
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+
+    MoveExecutor resumed;
+    const MoveResult result = resumed.resumeOperation(operations.first(), mounts);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(!QFileInfo::exists(stray));
+    QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// A crash during symlink or hardlink creation can leave a .slm-link-* temp
+// behind. Verification must ignore it like .slm-part-* (the executor removes
+// both once the component verifies), instead of forcing a full recopy.
+void MoverTest::resumeReusesVerifiedAndRemovesLinkTempFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    std::atomic_bool cancelAfterVerify{false};
+    MoveExecutor executor;
+    const MoveResult cancelled = executor.execute(
+        plan, mounts,
+        [&](const MoveProgress &p) {
+            if (p.phase == Phase::Verifying)
+                cancelAfterVerify.store(true);
+        },
+        [&]() { return cancelAfterVerify.load(); });
+    QVERIFY(cancelled.cancelled);
+
+    const QString destGame = destLibrary + QStringLiteral("/steamapps/common/Test Game");
+    QVERIFY(QFileInfo::exists(destGame + QStringLiteral("/game.dat")));
+    const QString stray = destGame + QStringLiteral("/.slm-link-999-stray");
+    QVERIFY(testutil::writeFile(stray, QByteArray("leftover")));
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+
+    MoveExecutor resumed;
+    const MoveResult result = resumed.resumeOperation(operations.first(), mounts);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(!QFileInfo::exists(stray));
+    const QString log = testutil::readFile(
+        JournalStore::logPath(operations.first().value(QStringLiteral("opId")).toString()));
+    QVERIFY2(log.contains(QStringLiteral("Reused verified")),
+             "the component must be reused, not recopied");
+    QVERIFY(!log.contains(QStringLiteral("recopying")));
+    QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// A pathologically large journal.json must be rejected, not slurped whole.
+void MoverTest::journalReadCapsHugeFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    QString error;
+    QVERIFY2(JournalStore::ensure(&error), qPrintable(error));
+    const QString opId = QStringLiteral("huge-journal");
+    QVERIFY(QDir().mkpath(JournalStore::operationDir(opId)));
+    const QString path = JournalStore::journalPath(opId);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QVERIFY(file.write(QByteArray(5 * 1024 * 1024, 'x')) == 5 * 1024 * 1024);
+    file.close();
+    QString readError;
+    QVERIFY(JournalStore::readObject(path, &readError).isEmpty());
+    QVERIFY(!readError.isEmpty());
+    // And it is skipped when listing operations.
+    QVERIFY(MoveExecutor::unfinishedOperations().isEmpty());
 }
 
 void MoverTest::revalidateRejectsChangedMount()

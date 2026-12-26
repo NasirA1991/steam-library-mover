@@ -334,8 +334,11 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
     if (dest->mount.fsType == QStringLiteral("tmpfs")
         || dest->mount.fsType == QStringLiteral("ramfs")
         || dest->mount.fsType == QStringLiteral("overlay")) {
-        addIssue(plan, Severity::Warning, QStringLiteral("volatile-filesystem"),
-                 QStringLiteral("Destination is RAM-backed or an overlay"),
+        // SAFETY.md: local block-backed filesystems only. RAM-backed and
+        // overlay destinations lose data on reboot, and the source payload is
+        // deleted after the move, so this is a blocker, not a warning.
+        addIssue(plan, Severity::Blocker, QStringLiteral("volatile-filesystem"),
+                 QStringLiteral("Destination is RAM-backed or an overlay, not a persistent block filesystem"),
                  QStringLiteral("Data may not survive a reboot or may be hidden by the overlay. "
                                 "Use a persistent local block filesystem for game data."));
     }

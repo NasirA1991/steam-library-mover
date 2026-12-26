@@ -23,9 +23,17 @@ QString errorText()
 bool tryPath(const QString &path, int *fd, QString *error, bool *permissionProblem)
 {
     const QByteArray encoded = QFile::encodeName(path);
-    const int opened = ::open(encoded.constData(),
-                              O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
-                              static_cast<mode_t>(0666));
+    int opened = ::open(encoded.constData(),
+                        O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+                        static_cast<mode_t>(0666));
+    if (opened < 0 && (errno == EACCES || errno == EPERM)) {
+        // The lock file exists but is not writable by us (e.g. created by
+        // another user in a shared lock directory). flock(LOCK_EX) works on a
+        // read-only descriptor, so retry read-only: a lock held by that other
+        // user is then still detected instead of silently using a different
+        // lock file.
+        opened = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    }
     if (opened < 0) {
         if (permissionProblem)
             *permissionProblem = (errno == EACCES || errno == EPERM || errno == EROFS

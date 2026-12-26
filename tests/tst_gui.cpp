@@ -46,6 +46,7 @@ private slots:
     void dragDropTarget();
     void healthDialogOpens();
     void batchMoveFlow();
+    void restoreDriveSortModeDoesNotCrash();
 };
 
 void GuiTest::initTestCase()
@@ -233,10 +234,16 @@ void GuiTest::dragDropTarget()
 
     QMimeData mime;
     mime.setData("application/x-steam-library-mover-appids", "12345,67890");
-    const QPoint pos = list.visualItemRect(item).center();
+    const QPointF pos = list.visualItemRect(item).center();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(list.viewport(), &enter);
     QDragMoveEvent move(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+#else
+    // Qt before 6.12 only provides the QPoint constructors.
+    QDragEnterEvent enter(pos.toPoint(), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QDragMoveEvent move(pos.toPoint(), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+#endif
+    QApplication::sendEvent(list.viewport(), &enter);
     QApplication::sendEvent(list.viewport(), &move);
     QDropEvent event(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(list.viewport(), &event);
@@ -299,6 +306,13 @@ void GuiTest::batchMoveFlow()
     qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
     qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
     qputenv("SLM_DISABLE_ARTWORK", "1");
+    // The fixture lives under the machine's temporary directory, which may be
+    // tmpfs (Arch default, /dev/shm, ...). The planner correctly refuses
+    // tmpfs/overlay destinations, which would disable the transfer button and
+    // hang the modal review dialog below. Use a deterministic ext4 mount table.
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
 
     MainWindow window;
     window.show();
@@ -360,13 +374,21 @@ void GuiTest::batchMoveFlow()
 
                 }
             }
-            if (auto *message = qobject_cast<QMessageBox *>(dialog);
-                message && message != nullptr && !summaryClosed) {
-                if (QAbstractButton *close = message->button(QMessageBox::Close))
-                    close->click();
-                else
+            if (auto *message = qobject_cast<QMessageBox *>(dialog)) {
+                if (message->windowTitle() == QStringLiteral("Steam Library Mover")) {
+                    if (!summaryClosed) {
+                        if (QAbstractButton *close = message->button(QMessageBox::Close))
+                            close->click();
+                        else
+                            message->accept();
+                        summaryClosed = true;
+                    }
+                } else {
+                    // Dismiss environment-dependent warnings (e.g. no sleep
+                    // inhibitor) so the move can proceed, without mistaking
+                    // them for the final queue summary.
                     message->accept();
-                summaryClosed = true;
+                }
             }
         }
     });
@@ -384,7 +406,46 @@ void GuiTest::batchMoveFlow()
     QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/common/Test Game 2/game.dat")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf")));
+    // The fake mount table goes away with the temporary directory; later tests
+    // must not try to load it.
+    qunsetenv("SLM_MOUNTINFO_FILE");
     window.close();
+}
+
+void GuiTest::restoreDriveSortModeDoesNotCrash()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+
+    QSettings settings;
+    settings.setValue(QStringLiteral("window/sortMode"),
+                      static_cast<int>(GameTableModel::SortMode::Drive));
+    settings.sync();
+
+    {
+        MainWindow window;
+        window.show();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+        QComboBox *sortCombo = nullptr;
+        for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+            if (combo->findData(static_cast<int>(GameTableModel::SortMode::Drive)) >= 0) {
+                sortCombo = combo;
+                break;
+            }
+        }
+        QVERIFY(sortCombo);
+        QCOMPARE(sortCombo->currentData().toInt(),
+                 static_cast<int>(GameTableModel::SortMode::Drive));
+    }
+
+    settings.remove(QStringLiteral("window/sortMode"));
+    settings.sync();
 }
 
 QTEST_MAIN(GuiTest)

@@ -467,6 +467,11 @@ int commandRecover(const QCommandLineParser &parser, const MountTable &mounts)
         const MoveResult result = executor.resumeOperation(journal, mounts);
         if (!result.ok) {
             err << result.error << '\n';
+            if (!result.journalPath.isEmpty()) {
+                // The resume actually started and failed during execution.
+                err << "Journal: " << result.journalPath << '\n';
+                return 3;
+            }
             return 1;
         }
         out << "Resumed and completed " << opId << '\n';

@@ -11,6 +11,7 @@ class VdfTest : public QObject
 private slots:
     void parseBasic();
     void parseEscapes();
+    void parseHexEscapeStrict();
     void parseDuplicateKeys();
     void parseInvalid();
     void roundTrip();
@@ -44,6 +45,15 @@ void VdfTest::parseEscapes()
     QVERIFY(document);
     QCOMPARE(document->root.childValue(QStringLiteral("path")),
              QStringLiteral("C:\\Games\\A \"quoted\""));
+}
+
+void VdfTest::parseHexEscapeStrict()
+{
+    // \x must take exactly two hex digits; QByteArray::toInt would also accept
+    // signs and whitespace ("\x-1" became byte 0xFF).
+    const auto doc = VdfDocument::parse("\"root\" { \"a\" \"\\x41\\x4G\\x-1\" }");
+    QVERIFY(doc);
+    QCOMPARE(doc->root.childValue(QStringLiteral("a")), QStringLiteral("Ax4Gx-1"));
 }
 
 void VdfTest::parseDuplicateKeys()

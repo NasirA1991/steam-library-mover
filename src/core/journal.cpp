@@ -14,6 +14,9 @@
 #include <QStandardPaths>
 #include <QUuid>
 
+#include <cerrno>
+#include <unistd.h>
+
 #include <algorithm>
 
 namespace slm {
@@ -90,6 +93,14 @@ QJsonObject readObject(const QString &path, QString *error)
     if (!file.open(QIODevice::ReadOnly)) {
         if (error)
             *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
+        return {};
+    }
+    constexpr qint64 kMaxJournalBytes = 4 * 1024 * 1024;
+    if (file.size() > kMaxJournalBytes) {
+        if (error)
+            *error = QStringLiteral("Invalid journal %1: file is larger than %2 bytes")
+                         .arg(path)
+                         .arg(kMaxJournalBytes);
         return {};
     }
     QJsonParseError parseError {};
@@ -185,6 +196,14 @@ bool Logger::open(QString *error)
         delete m_file;
         m_file = nullptr;
         return false;
+    }
+    // Logs contain local paths; docs/SAFETY.md promises mode 0600 like the
+    // journal. QFile creates with 0666 & ~umask, so set it explicitly (also
+    // fixes logs created by older versions with a wider mode).
+    if (::fchmod(m_file->handle(), static_cast<mode_t>(0600)) != 0 && errno != EINVAL
+        && errno != ENOTSUP) {
+        // Best-effort on filesystems without Unix modes; the parent
+        // directories are already 0700.
     }
     return true;
 }
