@@ -1048,11 +1048,14 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
 
 bool CopyEngine::verifyTree(const QString &source, const QString &destination, bool fullHash,
                             QString *error, const CancelFn &cancelled, const ProgressFn &progress,
-                            const HashLookup *sourceHashes, VerifyStats *stats)
+                            const HashLookup *sourceHashes, VerifyStats *stats,
+                            quint64 *sourceBytes)
 {
     ensureHashInitialized();
     if (stats)
         *stats = VerifyStats{};
+    if (sourceBytes)
+        *sourceBytes = 0;
     if (cancelled && cancelled()) {
         if (error)
             *error = QStringLiteral("Cancelled by user");
@@ -1069,6 +1072,8 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
             *error = sourceTree.error;
         return false;
     }
+    if (sourceBytes)
+        *sourceBytes = sourceTree.uniqueBytes;
     FileTree destTree = FileTree::scan(destination);
     if (cancelled && cancelled()) {
         if (error)

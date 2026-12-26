@@ -56,6 +56,8 @@ private slots:
     void resumeReusesVerifiedAndRemovesStrayTempFiles();
     void resumeReusesVerifiedAndRemovesLinkTempFiles();
     void journalReadCapsHugeFiles();
+    void executeFailsWhenSourceShrankAfterPlanning();
+    void resumeRefusesReuseWhenSourceShrankBeforeCrash();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
     void compatToolMetadata();
@@ -1130,6 +1132,94 @@ void MoverTest::journalReadCapsHugeFiles()
     QVERIFY(!readError.isEmpty());
     // And it is skipped when listing operations.
     QVERIFY(MoveExecutor::unfinishedOperations().isEmpty());
+}
+
+// A source that loses data between planning and execution must not produce a
+// "successful" move of a partial game: the copied bytes are compared with the
+// planned component size after verification.
+void MoverTest::executeFailsWhenSourceShrankAfterPlanning()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    // The source payload loses a file after planning (user action, crash of
+    // another tool, ...). Copy and verification alone would still "succeed"
+    // because both trees are self-consistent.
+    QVERIFY(QFile::remove(temp.path() + QStringLiteral(
+        "/libraryA/steamapps/common/Test Game/game.dat")));
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts);
+    QVERIFY2(!result.ok, "a shrunk source must not move successfully");
+    QVERIFY(result.error.contains(QStringLiteral("changed since planning")));
+    // Nothing was committed: no destination manifest, source manifest intact.
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(QFileInfo::exists(temp.path() + QStringLiteral(
+        "/libraryA/steamapps/appmanifest_12345.acf")));
+}
+
+// A crash mid-verification followed by source data loss on both sides must not
+// let resume "reuse" a component whose source no longer matches the plan: the
+// source's verified byte total is compared with the planned component size.
+void MoverTest::resumeRefusesReuseWhenSourceShrankBeforeCrash()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    // Cancel during the first component's verification: the game files were
+    // fully copied, so a later resume would reuse them.
+    std::atomic_bool cancelDuringVerify{false};
+    MoveExecutor executor;
+    const MoveResult cancelled = executor.execute(
+        plan, mounts,
+        [&](const MoveProgress &p) {
+            if (p.phase == Phase::Verifying)
+                cancelDuringVerify.store(true);
+        },
+        [&]() { return cancelDuringVerify.load(); });
+    QVERIFY(cancelled.cancelled);
+
+    // The source and the destination both lose the same file before the resume.
+    const QString sourceGameFile = temp.path() + QStringLiteral(
+        "/libraryA/steamapps/common/Test Game/game.dat");
+    const QString destGameFile = destLibrary + QStringLiteral(
+        "/steamapps/common/Test Game/game.dat");
+    QVERIFY(QFile::remove(sourceGameFile));
+    QVERIFY(QFile::remove(destGameFile));
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+    MoveExecutor resumed;
+    const MoveResult result = resumed.resumeOperation(operations.first(), mounts);
+    QVERIFY2(!result.ok, "reuse must be refused when the source shrank since planning");
+    QVERIFY(result.error.contains(QStringLiteral("changed since planning")));
+    QVERIFY(!QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
 }
 
 void MoverTest::revalidateRejectsChangedMount()

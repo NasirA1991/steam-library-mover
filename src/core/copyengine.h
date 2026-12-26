@@ -43,11 +43,13 @@ public:
 
     // Full verification may hash independent files in parallel. The progress
     // callback is serialized; callers must not assume it runs on their thread.
+    // sourceBytes, when not null, receives the source tree's unique byte total
+    // (hardlinks counted once) so callers can compare it with the planned size.
     static bool verifyTree(const QString &source, const QString &destination, bool fullHash,
                            QString *error = nullptr, const CancelFn &cancelled = {},
                            const ProgressFn &progress = {},
                            const HashLookup *sourceHashes = nullptr,
-                           VerifyStats *stats = nullptr);
+                           VerifyStats *stats = nullptr, quint64 *sourceBytes = nullptr);
 };
 
 } // namespace slm

@@ -436,6 +436,13 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         // still reports destination bytes so the bar stays monotonic.
         const quint64 verifyTotal = component.bytes;
         CopyEngine::HashLookup copyHashes;
+        // Bytes actually copied this run (fresh copy/repair paths) and the
+        // source's unique byte total as seen by verification (reuse path).
+        // Both are compared with the planned component size afterwards: the
+        // source must not have lost or gained data between planning and the
+        // copy, otherwise a "successful" move could commit a partial game.
+        qint64 copiedBytes = 0;
+        quint64 verifiedSourceBytes = 0;
         const QString verifyMessage = QStringLiteral("Verifying %1%2")
                                           .arg(componentKindName(component.kind),
                                                plan.options.fullVerify
@@ -446,6 +453,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                 const auto sourceData = fsutil::readFile(component.source, 32 * 1024 * 1024, verifyError);
                 if (!sourceData)
                     return false;
+                verifiedSourceBytes = static_cast<quint64>(sourceData->size());
                 const auto destData = fsutil::readFile(component.destination, 32 * 1024 * 1024, verifyError);
                 if (!destData)
                     return false;
@@ -470,16 +478,27 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                     emitProgress(progress, Phase::Verifying, verifyMessage, currentFile,
                                  bytesVerified, verifyTotal);
                 },
-                plan.options.fullVerify ? &copyHashes : nullptr);
+                plan.options.fullVerify ? &copyHashes : nullptr, nullptr, &verifiedSourceBytes);
+        };
+        const auto planSizeMatches = [&](quint64 actual) {
+            if (actual == component.bytes)
+                return true;
+            stateError = QStringLiteral("The %1 changed since planning: expected %2 bytes, found %3. "
+                                       "The source must stay untouched until the move finishes.")
+                             .arg(componentKindName(component.kind))
+                             .arg(component.bytes)
+                             .arg(actual);
+            return false;
         };
         auto copyComponent = [&](QString *copyError) -> bool {
             if (component.kind == ComponentKind::WorkshopManifest) {
                 const auto data = fsutil::readFile(component.source, 32 * 1024 * 1024, copyError);
                 if (!data)
                     return false;
+                copiedBytes = data->size();
                 return fsutil::writeFileAtomic(component.destination, *data, 0644, copyError);
             }
-            qint64 copied = 0;
+            copiedBytes = 0;
             return CopyEngine::copyTree(
                 component.source, component.destination,
                 [&](quint64 bytesInTree, const QString &currentFile) {
@@ -487,7 +506,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                  QStringLiteral("Copying %1").arg(componentKindName(component.kind)),
                                  currentFile, offset + bytesInTree, plan.totalBytes);
                 },
-                abortRequested, &copied, copyError, paused, &copyHashes);
+                abortRequested, &copiedBytes, copyError, paused, &copyHashes);
         };
 
         if (pathExistsNoFollow(component.destination)) {
@@ -498,6 +517,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             }
             QString verifyError;
             if (verifyComponent(&verifyError)) {
+                if (!planSizeMatches(verifiedSourceBytes)) {
+                    logger.write(QStringLiteral("Resume: %1").arg(stateError));
+                    return fail(stateError);
+                }
                 logger.write(QStringLiteral("Resume: reusing verified %1 at %2")
                                  .arg(componentKindName(component.kind), component.destination));
                 removeStrayTempFiles(component.destination, logger);
@@ -553,6 +576,12 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         }
         if (cancelled && cancelled())
             return cancelMove();
+
+        // The copy verified, but a source that lost or gained data between
+        // planning and copying would otherwise commit a partial game while
+        // reporting success.
+        if (!planSizeMatches(static_cast<quint64>(copiedBytes)))
+            return fail(stateError);
 
         offset += component.bytes;
         notify(phase, QStringLiteral("Copied %1").arg(componentKindName(component.kind)),
