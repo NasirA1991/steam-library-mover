@@ -2,8 +2,16 @@
 #include "sleepinhibitor.h"
 
 #include <QDBusConnection>
-#include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusReply>
+
+namespace {
+
+// These calls run on the GUI thread. Keep a hung system bus from freezing the
+// window for QDBus's default ~25 s timeout; a healthy bus answers immediately.
+constexpr int kInhibitCallTimeoutMs = 2000;
+
+} // namespace
 
 SleepInhibitor::~SleepInhibitor()
 {
@@ -16,20 +24,19 @@ bool SleepInhibitor::inhibit(const QString &reason)
     m_error.clear();
 
     if (QDBusConnection::systemBus().isConnected()) {
-        QDBusInterface login1(QStringLiteral("org.freedesktop.login1"),
-                              QStringLiteral("/org/freedesktop/login1"),
-                              QStringLiteral("org.freedesktop.login1.Manager"),
-                              QDBusConnection::systemBus());
-        if (login1.isValid()) {
-            const QDBusReply<QDBusUnixFileDescriptor> reply =
-                login1.call(QStringLiteral("Inhibit"), QStringLiteral("sleep"),
-                            QStringLiteral("Steam Library Mover"), reason,
-                            QStringLiteral("block"));
-            if (reply.isValid() && reply.value().isValid()) {
-                m_loginFd = reply.value();
-                m_active = true;
-                return true;
-            }
+        QDBusMessage message = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.login1"),
+            QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"),
+            QStringLiteral("Inhibit"));
+        message << QStringLiteral("sleep") << QStringLiteral("Steam Library Mover") << reason
+                << QStringLiteral("block");
+        const QDBusReply<QDBusUnixFileDescriptor> reply(
+            QDBusConnection::systemBus().call(message, QDBus::Block, kInhibitCallTimeoutMs));
+        if (reply.isValid() && reply.value().isValid()) {
+            m_loginFd = reply.value();
+            m_active = true;
+            return true;
         }
     }
 
@@ -37,18 +44,18 @@ bool SleepInhibitor::inhibit(const QString &reason)
     // (notably some sandboxes): inhibit the desktop screensaver. It is not a
     // full sleep inhibitor, but still helps on a desktop session.
     if (QDBusConnection::sessionBus().isConnected()) {
-        QDBusInterface screensaver(QStringLiteral("org.freedesktop.ScreenSaver"),
-                                   QStringLiteral("/org/freedesktop/ScreenSaver"),
-                                   QStringLiteral("org.freedesktop.ScreenSaver"),
-                                   QDBusConnection::sessionBus());
-        if (screensaver.isValid()) {
-            const QDBusReply<unsigned int> reply = screensaver.call(
-                QStringLiteral("Inhibit"), QStringLiteral("Steam Library Mover"), reason);
-            if (reply.isValid()) {
-                m_screenSaverCookie = reply.value();
-                m_active = true;
-                return true;
-            }
+        QDBusMessage message = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("Inhibit"));
+        message << QStringLiteral("Steam Library Mover") << reason;
+        const QDBusReply<unsigned int> reply(
+            QDBusConnection::sessionBus().call(message, QDBus::Block, kInhibitCallTimeoutMs));
+        if (reply.isValid()) {
+            m_screenSaverCookie = reply.value();
+            m_active = true;
+            return true;
         }
     }
 
@@ -61,12 +68,13 @@ void SleepInhibitor::release()
     if (m_loginFd.isValid())
         m_loginFd = QDBusUnixFileDescriptor();
     if (m_screenSaverCookie != 0) {
-        QDBusInterface screensaver(QStringLiteral("org.freedesktop.ScreenSaver"),
-                                   QStringLiteral("/org/freedesktop/ScreenSaver"),
-                                   QStringLiteral("org.freedesktop.ScreenSaver"),
-                                   QDBusConnection::sessionBus());
-        if (screensaver.isValid())
-            screensaver.call(QStringLiteral("UnInhibit"), m_screenSaverCookie);
+        QDBusMessage message = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("UnInhibit"));
+        message << m_screenSaverCookie;
+        QDBusConnection::sessionBus().call(message, QDBus::Block, kInhibitCallTimeoutMs);
         m_screenSaverCookie = 0;
     }
     m_active = false;

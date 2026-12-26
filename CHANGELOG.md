@@ -29,6 +29,16 @@
 - Resume removes leftover `.slm-part-*` temporaries when reusing a verified component.
 - Journal reads are capped at 4 MiB; VDF `\x` escapes require exactly two hex digits;
   `recover --resume` failures during execution exit with code 3 and print the journal path.
+- Recovery resume keeps the progress dialog's Cancel button working while the Recovery action
+  buttons remain disabled to prevent re-entrant resume/rollback.
+- Closing the window during the manifest commit now says that the current game will finish first,
+  instead of offering a cancel the executor ignores.
+- Sleep inhibition uses short-timeout D-Bus calls, so a hung system bus cannot freeze the window for
+  the default ~25 s; failed inhibition is still reported.
+- The Settings artwork checkbox is disabled and cleared while `SLM_DISABLE_ARTWORK` is set without
+  overwriting the saved preference.
+- Library Health scanning/quarantine and the NTFS Doctor are documented as synchronous GUI-thread
+  work.
 
 ## 0.2.0 — 2026-11-12
 

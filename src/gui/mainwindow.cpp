@@ -2706,10 +2706,11 @@ void MainWindow::showRecovery()
         progress.setAutoReset(false);
         progress.setMinimumDuration(0);
         progress.setValue(0);
-        // The resume runs synchronously here, so keep the dialog's action
-        // buttons disabled and do not deliver user input while pumping events:
-        // otherwise a second Resume/Roll back/Forget click could re-enter the
-        // executor on the same journal and paths mid-copy.
+        // The resume runs synchronously here; keep the recovery dialog's action
+        // buttons disabled so a second Resume/Roll back/Forget click cannot
+        // re-enter the executor on the same journal and paths mid-copy. The
+        // progress dialog is window-modal and its Cancel button must keep
+        // working, so do not suppress user input while pumping events.
         buttons->setEnabled(false);
         slm::MoveExecutor executor;
         const slm::MoveResult result = executor.resumeOperation(
@@ -2721,7 +2722,7 @@ void MainWindow::showRecovery()
                 progress.setLabelText(update.message.isEmpty()
                                           ? slm::phaseName(update.phase)
                                           : update.message);
-                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QCoreApplication::processEvents();
             },
             [&]() { return progress.wasCanceled(); });
         progress.close();
@@ -2817,7 +2818,13 @@ void MainWindow::showSettings()
     workshop->setChecked(settings.value(QStringLiteral("components/workshop"), true).toBool());
     auto *artwork = new QCheckBox(
         QStringLiteral("Download missing box art from Steam's public CDN (cached locally)"), &dialog);
-    artwork->setChecked(settings.value(QStringLiteral("artwork/download"), true).toBool());
+    const bool artworkForcedOff = qEnvironmentVariableIsSet("SLM_DISABLE_ARTWORK");
+    artwork->setChecked(!artworkForcedOff
+                        && settings.value(QStringLiteral("artwork/download"), true).toBool());
+    if (artworkForcedOff) {
+        artwork->setEnabled(false);
+        artwork->setToolTip(QStringLiteral("Disabled by the SLM_DISABLE_ARTWORK environment variable."));
+    }
     layout->addWidget(verify);
     layout->addWidget(shader);
     layout->addWidget(workshop);
@@ -2842,7 +2849,8 @@ void MainWindow::showSettings()
         settings.setValue(QStringLiteral("verify/full"), verify->isChecked());
         settings.setValue(QStringLiteral("components/shadercache"), shader->isChecked());
         settings.setValue(QStringLiteral("components/workshop"), workshop->isChecked());
-        settings.setValue(QStringLiteral("artwork/download"), artwork->isChecked());
+        if (!artworkForcedOff)
+            settings.setValue(QStringLiteral("artwork/download"), artwork->isChecked());
         requestArtworkForScan();
     }
 }
@@ -2882,16 +2890,28 @@ void MainWindow::showAbout()
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_moveThread) {
-        if (QMessageBox::question(this, QStringLiteral("Move in progress"),
-                                  QStringLiteral("A move is running. Cancel it and close? The source data "
-                                                 "will not be removed, but a partial destination copy may "
-                                                 "remain."))
-            != QMessageBox::Yes) {
-            event->ignore();
-            return;
+        if (m_commitStarted) {
+            if (QMessageBox::question(this, QStringLiteral("Commit in progress"),
+                                      QStringLiteral("The final commit to Steam's library database has "
+                                                     "started. Cancelling is no longer possible; closing "
+                                                     "will wait for the current game to finish. Close now?"))
+                != QMessageBox::Yes) {
+                event->ignore();
+                return;
+            }
+            m_moveThread->wait();
+        } else {
+            if (QMessageBox::question(this, QStringLiteral("Move in progress"),
+                                      QStringLiteral("A move is running. Cancel it and close? The source data "
+                                                     "will not be removed, but a partial destination copy may "
+                                                     "remain."))
+                != QMessageBox::Yes) {
+                event->ignore();
+                return;
+            }
+            m_moveThread->cancel();
+            m_moveThread->wait();
         }
-        m_moveThread->cancel();
-        m_moveThread->wait();
     }
     if (m_scanThread)
         m_scanThread->wait();
