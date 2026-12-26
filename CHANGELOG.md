@@ -4,6 +4,9 @@
 
 - Restoring a saved non-default sort mode no longer crashes the window during startup; the sort
   selector is restored without firing its change handler before the destination widgets exist.
+- Moves now compare the bytes actually copied (or verified during resume) with the planned component
+  size; if the source changed after planning, the operation fails before commit instead of reporting
+  success for a partial game.
 - Rollback now works after a crash between the `libraryfolders.vdf` commit and the source-manifest
   removal: the existence of the source manifest is the guard, as documented in `docs/SAFETY.md`.
 - Rollback and resume validation is stricter: destinations must be inside the destination library

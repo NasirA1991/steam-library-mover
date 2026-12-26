@@ -41,6 +41,10 @@ types and sizes only, and cannot detect same-size corruption; the GUI and CLI la
 source manifest is removed only after the destination manifest is written and the library database
 is updated. Until that point the source installation remains valid.
 
+The executor also compares the bytes actually copied (or verified during a resume) with the planned
+component size. If the source changed after planning, the move fails before the destination manifest
+or library database is written.
+
 If the source manifest cannot be removed, the tool restores the original `libraryfolders.vdf` and
 removes the destination manifest, leaving the source authoritative.
 
