@@ -367,13 +367,21 @@ void GuiTest::batchMoveFlow()
 
                 }
             }
-            if (auto *message = qobject_cast<QMessageBox *>(dialog);
-                message && message != nullptr && !summaryClosed) {
-                if (QAbstractButton *close = message->button(QMessageBox::Close))
-                    close->click();
-                else
+            if (auto *message = qobject_cast<QMessageBox *>(dialog)) {
+                if (message->windowTitle() == QStringLiteral("Steam Library Mover")) {
+                    if (!summaryClosed) {
+                        if (QAbstractButton *close = message->button(QMessageBox::Close))
+                            close->click();
+                        else
+                            message->accept();
+                        summaryClosed = true;
+                    }
+                } else {
+                    // Dismiss environment-dependent warnings (e.g. no sleep
+                    // inhibitor) so the move can proceed, without mistaking
+                    // them for the final queue summary.
                     message->accept();
-                summaryClosed = true;
+                }
             }
         }
     });
