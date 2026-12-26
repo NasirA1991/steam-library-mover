@@ -46,6 +46,7 @@ private slots:
     void dragDropTarget();
     void healthDialogOpens();
     void batchMoveFlow();
+    void restoreDriveSortModeDoesNotCrash();
 };
 
 void GuiTest::initTestCase()
@@ -385,6 +386,42 @@ void GuiTest::batchMoveFlow()
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf")));
     window.close();
+}
+
+void GuiTest::restoreDriveSortModeDoesNotCrash()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+
+    QSettings settings;
+    settings.setValue(QStringLiteral("window/sortMode"),
+                      static_cast<int>(GameTableModel::SortMode::Drive));
+    settings.sync();
+
+    {
+        MainWindow window;
+        window.show();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+        QComboBox *sortCombo = nullptr;
+        for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+            if (combo->findData(static_cast<int>(GameTableModel::SortMode::Drive)) >= 0) {
+                sortCombo = combo;
+                break;
+            }
+        }
+        QVERIFY(sortCombo);
+        QCOMPARE(sortCombo->currentData().toInt(),
+                 static_cast<int>(GameTableModel::SortMode::Drive));
+    }
+
+    settings.remove(QStringLiteral("window/sortMode"));
+    settings.sync();
 }
 
 QTEST_MAIN(GuiTest)

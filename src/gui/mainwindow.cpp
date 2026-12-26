@@ -437,8 +437,13 @@ void MainWindow::buildUi()
         savedSettings.value(QStringLiteral("window/sortAscending"), true).toBool();
     m_model->setSort(static_cast<GameTableModel::SortMode>(savedSort), savedAscending);
     const int sortIndex = m_sortMode->findData(savedSort);
-    if (sortIndex >= 0)
+    if (sortIndex >= 0) {
+        // Do not emit currentIndexChanged yet: its slot calls
+        // onSelectionChanged(), which touches widgets (m_destination,
+        // m_summary, ...) that are created later in buildUi().
+        const QSignalBlocker blocker(m_sortMode);
         m_sortMode->setCurrentIndex(sortIndex);
+    }
     updateSortIndicator();
     connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             &MainWindow::onSelectionChanged);

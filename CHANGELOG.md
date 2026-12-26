@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restoring a saved non-default sort mode no longer crashes the window during startup; the sort
+  selector is restored without firing its change handler before the destination widgets exist.
 - Rollback now works after a crash between the `libraryfolders.vdf` commit and the source-manifest
   removal: the existence of the source manifest is the guard, as documented in `docs/SAFETY.md`.
 - Rollback and resume validation is stricter: destinations must be inside the destination library
