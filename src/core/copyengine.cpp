@@ -1086,7 +1086,12 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
     QHash<QString, const FileEntry *> destEntries;
     int extra = 0;
     for (const FileEntry &entry : destTree.entries) {
-        if (QFileInfo(entry.relativePath).fileName().startsWith(QStringLiteral(".slm-part-")))
+        // Interrupted copies can leave .slm-part-* (file) or .slm-link-*
+        // (symlink/hardlink) temporaries behind; the executor removes them
+        // once the component verifies clean, so verification ignores both.
+        const QString entryName = QFileInfo(entry.relativePath).fileName();
+        if (entryName.startsWith(QStringLiteral(".slm-part-"))
+            || entryName.startsWith(QStringLiteral(".slm-link-")))
             continue;
         destEntries.insert(entry.relativePath, &entry);
         extra++;

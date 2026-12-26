@@ -54,6 +54,7 @@ private slots:
     void journalAndLogFilesArePrivate();
     void volatileDestinationBlocks();
     void resumeReusesVerifiedAndRemovesStrayTempFiles();
+    void resumeReusesVerifiedAndRemovesLinkTempFiles();
     void journalReadCapsHugeFiles();
     void revalidateRejectsChangedMount();
     void keepSourceBackup();
@@ -1050,6 +1051,61 @@ void MoverTest::resumeReusesVerifiedAndRemovesStrayTempFiles()
     const MoveResult result = resumed.resumeOperation(operations.first(), mounts);
     QVERIFY2(result.ok, qPrintable(result.error));
     QVERIFY(!QFileInfo::exists(stray));
+    QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+    QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
+}
+
+// A crash during symlink or hardlink creation can leave a .slm-link-* temp
+// behind. Verification must ignore it like .slm-part-* (the executor removes
+// both once the component verifies), instead of forcing a full recopy.
+void MoverTest::resumeReusesVerifiedAndRemovesLinkTempFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY(error.isEmpty());
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(!plan.hasBlocker());
+
+    std::atomic_bool cancelAfterVerify{false};
+    MoveExecutor executor;
+    const MoveResult cancelled = executor.execute(
+        plan, mounts,
+        [&](const MoveProgress &p) {
+            if (p.phase == Phase::Verifying)
+                cancelAfterVerify.store(true);
+        },
+        [&]() { return cancelAfterVerify.load(); });
+    QVERIFY(cancelled.cancelled);
+
+    const QString destGame = destLibrary + QStringLiteral("/steamapps/common/Test Game");
+    QVERIFY(QFileInfo::exists(destGame + QStringLiteral("/game.dat")));
+    const QString stray = destGame + QStringLiteral("/.slm-link-999-stray");
+    QVERIFY(testutil::writeFile(stray, QByteArray("leftover")));
+
+    const QList<QJsonObject> operations = MoveExecutor::unfinishedOperations();
+    QVERIFY(!operations.isEmpty());
+    QString reason;
+    QVERIFY2(MoveExecutor::canResume(operations.first(), &reason), qPrintable(reason));
+
+    MoveExecutor resumed;
+    const MoveResult result = resumed.resumeOperation(operations.first(), mounts);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(!QFileInfo::exists(stray));
+    const QString log = testutil::readFile(
+        JournalStore::logPath(operations.first().value(QStringLiteral("opId")).toString()));
+    QVERIFY2(log.contains(QStringLiteral("Reused verified")),
+             "the component must be reused, not recopied");
+    QVERIFY(!log.contains(QStringLiteral("recopying")));
     QVERIFY(QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
     QVERIFY(!QFileInfo::exists(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf")));
 }

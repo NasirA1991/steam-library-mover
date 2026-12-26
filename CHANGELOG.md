@@ -26,7 +26,8 @@
   normal copy, so verification cannot fail on a correct destination.
 - The machine-wide instance lock detects a lock held by another user even when the lock file is not
   writable by us (read-only `flock` retry) instead of silently using a different lock file.
-- Resume removes leftover `.slm-part-*` temporaries when reusing a verified component.
+- Verification ignores both `.slm-part-*` and `.slm-link-*` temporaries, and resume removes the
+  leftovers when reusing a verified component.
 - Journal reads are capped at 4 MiB; VDF `\x` escapes require exactly two hex digits;
   `recover --resume` failures during execution exit with code 3 and print the journal path.
 - Recovery resume keeps the progress dialog's Cancel button working while the Recovery action
