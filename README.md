@@ -39,7 +39,7 @@ It reviews the move first, refuses unsafe destinations, journals every operation
 source intact until the destination has been verified and the Steam manifest has been updated.
 The desktop app and CLI use the same move engine.
 
-**Current public release:** v0.2.0 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
+**Current public release:** v0.2.1 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
 [roadmap decisions](docs/ROADMAP.md).
 
 ## Installation
@@ -233,6 +233,8 @@ manifest has been updated. If something fails before that point, the source rema
 - **Review before touching files** — see the source, destination, free space, payload size and every
   blocker before a move starts. Uncheck individual games and re-run a fresh preflight from the same
   review.
+- **Planned-size validation** — the bytes copied (or verified on resume) must match the planned
+  component size; a source that changed after planning aborts the move before commit.
 - **Full SHA-256 verification by default** — quick mode is an explicit opt-out for speed and does not
   detect same-size corruption.
 - **Copy-on-write when available** — reflinks on Btrfs and reflink-enabled XFS make compatible copies

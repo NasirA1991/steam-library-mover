@@ -59,6 +59,11 @@
   </keywords>
 
   <releases>
+    <release version="0.2.1" date="2026-12-26">
+      <description>
+        <p>Hardens the move transaction and recovery paths after an independent review: planned-size validation before commit, rollback after a crash in the VDF commit window, stricter journal destination validation, refusal of volatile destinations, and a startup crash fix for saved sort preferences.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-12">
       <description>
         <p>Speeds up transfer verification and copying: source hashes are captured during copy and reused for destination-only verification, files verify and copy concurrently where safe, sparse files keep their holes, and copy completion is atomic. The review dialog now supports per-game selection and fresh preflight checks, and the window remembers its layout.</p>

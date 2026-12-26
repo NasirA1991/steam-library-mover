@@ -4,7 +4,7 @@ Steam Library Mover is a public alpha project. The roadmap is a record of priori
 not a dated delivery schedule. Safety, data preservation and recoverability come before new
 convenience features.
 
-Current public release: **v0.2.0**. Shipped behavior is documented in the
+Current public release: **v0.2.1**. Shipped behavior is documented in the
 [release notes](RELEASE_NOTES.md) and [changelog](../CHANGELOG.md); this page describes what is
 being considered next and what the project deliberately does not do.
 
@@ -16,7 +16,8 @@ The following are implemented and supported in the current release:
 - Journaled copy → verify → sync → manifest/VDF commit → source cleanup.
 - Resume of operations interrupted before the manifest commit, including one automatic
   remove-and-recopy repair of a failed verification.
-- Rollback while the source manifest still exists.
+- Rollback while the source manifest still exists, including after the `libraryfolders.vdf` commit.
+- Planned-size validation before commit; volatile tmpfs/ramfs/overlay destinations are refused.
 - Machine-wide instance lock and mid-copy Steam/Proton/Wine process monitoring.
 - Full SHA-256 verification by default; quick verification as an explicit opt-out.
 - Copy-time source hashing with destination-only full verification when source metadata is unchanged.

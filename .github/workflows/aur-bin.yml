@@ -9,7 +9,7 @@ on:
       tag:
         description: Release tag to publish as steam-library-mover-bin
         required: true
-        default: v0.2.0
+        default: v0.2.1
 
 permissions:
   contents: read
