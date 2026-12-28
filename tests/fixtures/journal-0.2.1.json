@@ -1,0 +1,78 @@
+{
+    "appId": 12345,
+    "attempts": 1,
+    "backupDir": "@ROOT@/state/operations/@OP@/backup",
+    "components": [
+        {
+            "bytes": 1048582,
+            "destination": "@ROOT@/libraryB/steamapps/common/Test Game",
+            "kind": 0,
+            "note": "",
+            "required": true,
+            "skip": false,
+            "source": "@ROOT@/libraryA/steamapps/common/Test Game"
+        },
+        {
+            "bytes": 6,
+            "destination": "@ROOT@/libraryB/steamapps/compatdata/12345",
+            "kind": 2,
+            "note": "",
+            "required": true,
+            "skip": false,
+            "source": "@ROOT@/steam/steamapps/compatdata/12345"
+        },
+        {
+            "bytes": 4096,
+            "destination": "@ROOT@/libraryB/steamapps/shadercache/12345",
+            "kind": 3,
+            "note": "",
+            "required": false,
+            "skip": false,
+            "source": "@ROOT@/libraryA/steamapps/shadercache/12345"
+        },
+        {
+            "bytes": 2048,
+            "destination": "@ROOT@/libraryB/steamapps/workshop/content/12345",
+            "kind": 4,
+            "note": "",
+            "required": false,
+            "skip": false,
+            "source": "@ROOT@/libraryA/steamapps/workshop/content/12345"
+        },
+        {
+            "bytes": 36,
+            "destination": "@ROOT@/libraryB/steamapps/workshop/appworkshop_12345.acf",
+            "kind": 5,
+            "note": "",
+            "required": false,
+            "skip": false,
+            "source": "@ROOT@/libraryA/steamapps/workshop/appworkshop_12345.acf"
+        },
+        {
+            "bytes": 160,
+            "destination": "@ROOT@/libraryB/steamapps/appmanifest_12345.acf",
+            "kind": 1,
+            "note": "",
+            "required": true,
+            "skip": false,
+            "source": "@ROOT@/libraryA/steamapps/appmanifest_12345.acf"
+        }
+    ],
+    "createdAt": "2026-12-28T17:18:58Z",
+    "destinationLibrary": "@ROOT@/libraryB",
+    "error": "",
+    "fullVerify": true,
+    "installDir": "Test Game",
+    "keepSourceBackup": false,
+    "logPath": "@ROOT@/state/operations/@OP@/log.txt",
+    "manifest": "@ROOT@/libraryA/steamapps/appmanifest_12345.acf",
+    "message": "Verifying Game files (full checksum)",
+    "name": "Test Game",
+    "opId": "@OP@",
+    "phase": "Verifying",
+    "sourceLibrary": "@ROOT@/libraryA",
+    "state": "cancelled",
+    "updatedAt": "2026-12-28T17:18:58Z",
+    "vdf": "@ROOT@/steam/steamapps/libraryfolders.vdf",
+    "version": 1
+}

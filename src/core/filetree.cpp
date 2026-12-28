@@ -68,7 +68,7 @@ QString reservedDeviceReason(const QString &name)
 }
 
 bool scanDirectory(const QString &absolutePath, const QString &relativePath, FileTree &tree,
-                   QSet<QString> &seenInodes, int depth, QString *error)
+                   QSet<QString> &seenInodes, int depth, QString *error, const std::function<bool()> &cancel)
 {
     if (depth > 256) {
         if (error)
@@ -84,6 +84,12 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
 
     bool ok = true;
     for (;;) {
+        if (cancel && cancel()) {
+            if (error)
+                *error = QStringLiteral("Scan cancelled before any files were changed.");
+            ok = false;
+            break;
+        }
         errno = 0;
         const dirent *entry = ::readdir(dir);
         if (!entry) {
@@ -155,7 +161,7 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             fileEntry.type = FileEntryType::Directory;
             tree.directoryCount++;
             tree.entries.append(fileEntry);
-            if (!scanDirectory(childAbsolute, childRelative, tree, seenInodes, depth + 1, error)) {
+            if (!scanDirectory(childAbsolute, childRelative, tree, seenInodes, depth + 1, error, cancel)) {
                 ok = false;
                 break;
             }
@@ -193,7 +199,7 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
 
 } // namespace
 
-FileTree FileTree::scan(const QString &rootPath)
+FileTree FileTree::scan(const QString &rootPath, const std::function<bool()> &cancel)
 {
     FileTree tree;
     tree.root = QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
@@ -209,7 +215,7 @@ FileTree FileTree::scan(const QString &rootPath)
     }
 
     QSet<QString> seenInodes;
-    tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error);
+    tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error, cancel);
     return tree;
 }
 

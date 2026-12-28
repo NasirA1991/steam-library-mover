@@ -5,6 +5,7 @@
 
 #include <QString>
 #include <QVector>
+#include <functional>
 
 namespace slm {
 
@@ -37,7 +38,7 @@ struct FileTree
     bool ok = false;
     QString error;
 
-    static FileTree scan(const QString &rootPath);
+    static FileTree scan(const QString &rootPath, const std::function<bool()> &cancel = {});
 };
 
 bool isValidWindowsComponent(const QString &name, QString *reason = nullptr);

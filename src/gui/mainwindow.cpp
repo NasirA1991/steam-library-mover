@@ -41,6 +41,7 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QFrame>
 #include <QFont>
@@ -2189,8 +2190,6 @@ void MainWindow::finishMoveQueue(const QString &stopReason)
             details << QStringLiteral("Log: %1").arg(result.logPath);
         if (!result.journalPath.isEmpty())
             details << QStringLiteral("Journal: %1").arg(result.journalPath);
-        for (const QString &cleanup : result.cleanupErrors)
-            errors << QStringLiteral("Cleanup: %1").arg(cleanup);
         for (const QString &backup : result.backupPaths)
             backups << backup;
     }
@@ -2760,11 +2759,18 @@ void MainWindow::showRecovery()
         const int row = table->currentRow();
         return (row >= 0 && row < operations.size()) ? operations.at(row) : QJsonObject{};
     };
+    auto *recoveryStatus = new QLabel(&dialog);
+    recoveryStatus->setWordWrap(true);
+    recoveryStatus->setTextFormat(Qt::PlainText);
+    recoveryStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(recoveryStatus);
     const auto refreshActions = [&]() {
         const QJsonObject operation = selectedOperation();
         QString reason;
         const bool canResume = !operation.isEmpty()
             && slm::MoveExecutor::canResume(operation, &reason);
+        recoveryStatus->setText(reason.isEmpty() ? QString()
+            : QStringLiteral("Cannot resume: %1").arg(reason));
         resume->setEnabled(canResume);
         resume->setToolTip(canResume ? QStringLiteral("Reuse verified files and continue this operation")
                                      : reason);
@@ -2869,8 +2875,11 @@ void MainWindow::showRecovery()
                                   result.error);
             return;
         }
-        QMessageBox::information(&dialog, QStringLiteral("Resumed"),
-                                 QStringLiteral("The interrupted operation was resumed and completed."));
+        if (result.error.isEmpty())
+            QMessageBox::information(&dialog, QStringLiteral("Resumed"),
+                                     QStringLiteral("The interrupted operation was resumed and completed."));
+        else
+            QMessageBox::warning(&dialog, QStringLiteral("Resumed with warnings"), result.error);
         dialog.accept();
     });
     connect(rollback, &QPushButton::clicked, &dialog, [&]() {
@@ -2886,9 +2895,34 @@ void MainWindow::showRecovery()
                                                  "by a rollback."))
             != QMessageBox::Yes)
             return;
+        const auto operation = operations.at(row);
         QString error;
-        if (!slm::MoveExecutor::rollbackOperation(operations.at(row), &error)) {
-            QMessageBox::critical(&dialog, QStringLiteral("Rollback failed"), error);
+        bool restored = false;
+        QProgressDialog progress(QStringLiteral("Checking source files and rolling back…"),
+                                 QStringLiteral("Cancel checks"), 0, 0, &dialog);
+        progress.setWindowModality(Qt::WindowModal);
+        QEventLoop loop;
+        auto *worker = QThread::create([&]() {
+            restored = slm::MoveExecutor::rollbackOperation(operation, &error, [] {
+                return QThread::currentThread()->isInterruptionRequested();
+            });
+        });
+        connect(&progress, &QProgressDialog::canceled, worker, &QThread::requestInterruption);
+        connect(worker, &QThread::finished, &loop, &QEventLoop::quit);
+        buttons->setEnabled(false);
+        table->setEnabled(false);
+        worker->start();
+        progress.show();
+        loop.exec();
+        worker->wait();
+        delete worker;
+        progress.close();
+        table->setEnabled(true);
+        buttons->setEnabled(true);
+        if (!restored) {
+            recoveryStatus->setText(error + QStringLiteral(
+                "\nKeep both copies and the journal. Use View log and Open folder to inspect the "
+                "operation. Check which library has the game manifest before manual cleanup."));
             return;
         }
         QMessageBox::information(&dialog, QStringLiteral("Rolled back"),
