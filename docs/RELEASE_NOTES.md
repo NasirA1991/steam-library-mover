@@ -1,16 +1,19 @@
 # Steam Library Mover v0.3.0 — alpha
 
+**This alpha moves real game files and removes the originals after a successful move.**
 Keep an independent backup of irreplaceable saves and game data. Close Steam and all games
 before moving files.
 
 ## Library and transfer controls
 
 - Use **List** for sortable columns or **Grid** for artwork. Both views use the same selection.
-  The window remembers your view. Press **Ctrl+F** to search and **Esc** to clear the search.
+  The window remembers your view. Press **Ctrl+F** to search and **Esc** in the search box to clear it.
 - Filters keep checked games in the batch. The count above the list identifies hidden selections.
-  The list header toggles visible games. **Clear** removes all checks across libraries.
-- The transfer bar estimates destination usage from the reported game payload. Review runs
-  a fresh preflight including selected extra components before starting.
+  **All visible** toggles the filtered games in both views. **Clear** removes all checks across libraries.
+- Right-click a grid tile for game actions or drag it to a library. Double-click or press
+  **Enter** to include the game and review the transfer. **Space** toggles its check.
+- The bar estimates free space while copying the reported game payload. Even on the same drive,
+  both copies must fit until cleanup. Review checks the selected extra components before starting.
 - The toolbar shows Steam status. Find **Show tools** in **View**, and Library Health,
   NTFS Doctor, Recovery and Settings in **Tools**.
 
@@ -22,8 +25,20 @@ source manifest. Recovery checks both component paths against the game manifest.
 has shrunk, or Steam has made independent changes to the library database, preserve both copies
 and review the [recovery guidance](SAFETY.md#backups-and-journal).
 
+A new library can receive its first Proton prefix even if a transfer was interrupted before
+the mover created `steamapps/compatdata`. Recovery also accepts this state in 0.2.1 journals.
+The dialog explains why resume is unavailable. Rollback scans run in the background. You can
+cancel those checks before rollback starts changing files.
+
+If the mover cannot record the cleanup phase after committing the destination, it keeps the
+source payload. If it cannot save completion, Recovery may still list the operation. Check the
+log and both libraries before cleaning up any leftover files.
+
 ## Safety notes
 
+- A filename or symlink target that cannot round-trip through UTF-8 blocks the affected move.
+  Back up the game, check the reported directory and repair the affected names or links before
+  rescanning. Avoid bulk renaming because mods and saves may refer to those paths.
 - Full SHA-256 verification remains the default. Quick verification checks paths and sizes only and
   cannot detect same-size corruption.
 - Planned-size validation compares total component bytes. It catches a source that grows or shrinks

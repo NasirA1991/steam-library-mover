@@ -83,7 +83,8 @@ environment data. After a move finishes, operations in a final state (`done`,
 cancelled operations are kept until Recovery resumes, rolls back or forgets them.
 
 Recovery checks that each component belongs to the recorded game and library. A Proton prefix
-may use the library's resolved `compatdata` target. Shared prefixes are skipped. If verification
+may use the library's resolved `compatdata` target. A new destination may lack that directory
+until its first prefix is copied. A broken symlink still blocks recovery. Shared prefixes are skipped. If verification
 fails, the mover rechecks the source size before discarding a partial destination for repair.
 
 Rollback requires the original source manifest and checks any destination manifest against its
@@ -91,7 +92,10 @@ backup. Before removing a destination component, it checks that the source still
 byte count. The library database must match the backup or the exact result of applying this
 move to the backup. In the latter case, rollback restores the backup before removing any files.
 Unrelated database changes stop rollback. Preserve both copies and the journal for manual review
-if recovery reports a conflict.
+if recovery reports a conflict. Open **Recovery → Open folder** to compare the journal and backup
+with the current manifest and `libraryfolders.vdf`. Restoring an old database over unrelated edits
+can remove other games' registrations. If the source manifest is gone, verify the destination
+installation and saves before manually removing any leftover source files.
 
 Rollback remains available after the database update until the source manifest is removed,
 subject to these checks. It refuses to run as root or while Steam or a relevant game is running.

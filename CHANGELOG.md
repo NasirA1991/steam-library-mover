@@ -5,9 +5,14 @@
 - Switch between the compact list and artwork grid. The window remembers the last view.
 - Search and library filters keep checked games in the transfer. The summary shows how many
   are hidden. The list header toggles visible games and Clear removes every check.
-- The transfer bar previews available capacity after the move. Libraries with identical names
-  get distinct labels in the app.
-
+- The transfer bar estimates free space during the payload copy and shows any shortfall.
+  Libraries with identical names get distinct labels. Theme changes refresh both sets of icons.
+- Grid supports review with Enter or double-click, the game menu and dragging to a library.
+  **All visible** toggles the filtered games from either view.
+- Recovery handles a new destination without a Proton directory, including interrupted 0.2.1
+  transfers. Rollback checks run in the background and can be cancelled before cleanup.
+- If the cleanup phase cannot be recorded, the mover keeps the source files. A failed final
+  journal write now raises a warning after the transfer.
 - Resume and rollback check the game, component paths and original manifests. Recovery preserves
   destination copies if the source size has changed. Rollback leaves unrelated Steam database
   edits intact.
@@ -17,8 +22,8 @@
   and symlink targets that cannot be copied losslessly. Long link names now work.
 - Quick transfers skip unused payload hashes. Scans avoid formatting inode keys for ordinary
   files. Recovery collects stray temporary files during verification, preserving matching game files.
-- Turning off artwork cancels pending downloads. Game search supports Ctrl+F and Esc, and the
-  filter controls have accessible names.
+- Turning off artwork cancels pending downloads. Press Ctrl+F to search and Esc in the search
+  box to clear it. Filter controls have accessible names.
 
 ## 0.2.1 — 2026-12-26
 
