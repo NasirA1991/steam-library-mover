@@ -108,7 +108,8 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
         // Linux permits arbitrary bytes. Never silently copy a different name.
         if (QFile::encodeName(name) != rawName) {
             if (error)
-                *error = QStringLiteral("Unrepresentable filename in %1 (bytes: %2)")
+                *error = QStringLiteral("Unrepresentable filename in %1 (bytes: %2). "
+                                        "Back up the file and check its name for invalid UTF-8.")
                              .arg(absolutePath, QString::fromLatin1(rawName.toHex()));
             ok = false;
             break;
@@ -147,7 +148,8 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             fileEntry.symlinkTarget = QString::fromUtf8(*target);
             if (fileEntry.symlinkTarget.toUtf8() != *target) {
                 if (error)
-                    *error = QStringLiteral("Unrepresentable symlink target at %1").arg(childAbsolute);
+                    *error = QStringLiteral("Unrepresentable symlink target at %1. "
+                                            "Check the target for invalid UTF-8.").arg(childAbsolute);
                 ok = false;
                 break;
             }

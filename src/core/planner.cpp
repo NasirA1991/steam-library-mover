@@ -386,7 +386,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
     FileTree gameTree = FileTree::scan(sourceGame);
     if (!gameTree.ok) {
         addIssue(plan, Severity::Blocker, QStringLiteral("scan-game-failed"),
-                 QStringLiteral("Cannot scan the game directory"), gameTree.error);
+                 QStringLiteral("Cannot scan the game directory for %1").arg(game->name), gameTree.error);
     } else {
         addUnsupportedTypes(plan, gameTree, ComponentKind::Game);
         if (destinationExists(destGame)) {
@@ -500,7 +500,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
         FileTree prefixTree = FileTree::scan(resolvedSourcePrefix);
         if (!prefixTree.ok) {
             addIssue(plan, Severity::Blocker, QStringLiteral("scan-prefix-failed"),
-                     QStringLiteral("Cannot scan the Proton prefix"), prefixTree.error);
+                     QStringLiteral("Cannot scan the Proton prefix for %1").arg(game->name), prefixTree.error);
         } else {
             if (destinationExists(resolvedDestPrefix)) {
                 addIssue(plan, Severity::Blocker, QStringLiteral("destination-prefix-exists"),

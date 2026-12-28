@@ -947,7 +947,10 @@ bool MoveExecutor::canResume(const QJsonObject &journal, QString *reason)
         return no(QStringLiteral("Operation is already finished"));
     }
     if (!phaseAllowsResume(journal.value(QStringLiteral("phase")).toString())) {
-        return no(QStringLiteral("The manifest commit has started; roll back instead of resuming"));
+        if (!QFileInfo::exists(journal.value(QStringLiteral("manifest")).toString()))
+            return no(QStringLiteral("The source manifest is missing after commit began. Keep both "
+                                     "copies and check the destination manifest before manual cleanup."));
+        return no(QStringLiteral("The manifest commit has started. Try rolling back instead of resuming."));
     }
 
     QString parseError;
