@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gamegrid.h"
+#include "dragsupport.h"
 #include "gamemodel.h"
 
 #include <QApplication>
@@ -38,6 +39,7 @@ public:
         QStyleOptionButton box;
         box.palette = o.palette;
         box.rect = QRect(art.topLeft(), QSize(18, 18));
+        p->fillRect(box.rect.adjusted(-2, -2, 2, 2), o.palette.base());
         box.state = QStyle::State_Enabled | (checked ? QStyle::State_On : QStyle::State_Off);
         QApplication::style()->drawPrimitive(QStyle::PE_IndicatorCheckBox, &box, p, o.widget);
 
@@ -71,18 +73,21 @@ GameGrid::GameGrid(GameTableModel *games, QWidget *parent)
 {
     setObjectName(QStringLiteral("gameGrid"));
     setAccessibleName(QStringLiteral("Game grid"));
-    setAccessibleDescription(QStringLiteral("Click or press Space to check a game for transfer"));
+    setAccessibleDescription(QStringLiteral("Click or press Space to toggle a game. Press Enter to review."));
     setViewMode(QListView::IconMode);
     setMovement(QListView::Static);
     setResizeMode(QListView::Adjust);
     setUniformItemSizes(true);
-    setSelectionMode(QAbstractItemView::NoSelection);
+    setSelectionMode(QAbstractItemView::SingleSelection);
+    setDragDropMode(QAbstractItemView::DragOnly);
+    setDragEnabled(true);
     setEditTriggers(QAbstractItemView::NoEditTriggers);
     setMouseTracking(true);
     setFrameShape(QFrame::NoFrame);
     setModel(games);
     setModelColumn(GameTableModel::NameColumn);
     setItemDelegate(new TileDelegate(this));
+    connect(this, &QListView::doubleClicked, this, &GameGrid::reviewRequested);
     connect(this, &QListView::clicked, this, &GameGrid::toggleGame);
 }
 
@@ -95,9 +100,19 @@ void GameGrid::toggleGame(const QModelIndex &index)
     model()->setData(check, on ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole);
 }
 
+void GameGrid::startDrag(Qt::DropActions)
+{
+    startGameDrag(this, {currentIndex()});
+}
+
 void GameGrid::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return) {
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        if (!event->isAutoRepeat())
+            emit reviewRequested(currentIndex());
+        return;
+    }
+    if (event->key() == Qt::Key_Space) {
         if (!event->isAutoRepeat())
             toggleGame(currentIndex());
         return;

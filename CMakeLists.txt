@@ -59,6 +59,7 @@ add_library(slm_gui STATIC
     src/gui/reviewdialog.h
     src/gui/gamemodel.cpp
     src/gui/gamegrid.cpp
+    src/gui/gamegrid.h
     src/gui/uiformat.cpp
     src/gui/theme.cpp
     src/gui/theme.h

@@ -7,10 +7,15 @@ class GameTableModel;
 
 class GameGrid : public QListView
 {
+    Q_OBJECT
 public:
     explicit GameGrid(GameTableModel *model, QWidget *parent);
 
+signals:
+    void reviewRequested(const QModelIndex &index);
+
 protected:
+    void startDrag(Qt::DropActions actions) override;
     void keyPressEvent(QKeyEvent *event) override;
 
 private:

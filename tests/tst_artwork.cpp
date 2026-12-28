@@ -3,15 +3,21 @@
 
 #include <QDir>
 #include <QImage>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QTcpServer>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <algorithm>
 
 class ArtworkTest : public QObject
 {
     Q_OBJECT
 private slots:
     void cacheHitEmitsReady();
+    void disableThenRefetch();
     void localArtworkEmitsReady();
     void disabledProviderDoesNothing();
     void envVarOverridesSetEnabled();
@@ -84,6 +90,36 @@ void ArtworkTest::envVarOverridesSetEnabled()
     provider.request(45);
     QCOMPARE(spy.count(), 0);
     qunsetenv("SLM_DISABLE_ARTWORK");
+}
+
+void ArtworkTest::disableThenRefetch()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_ARTWORK_DIR", temp.path().toUtf8());
+    qunsetenv("SLM_DISABLE_ARTWORK");
+    // Hold the request locally without making a connection to Steam.
+    QTcpServer proxy;
+    QVERIFY(proxy.listen(QHostAddress::LocalHost));
+    ArtworkProvider provider;
+    auto *manager = provider.findChild<QNetworkAccessManager *>();
+    QVERIFY(manager);
+    manager->setProxy(QNetworkProxy(QNetworkProxy::HttpProxy, QStringLiteral("127.0.0.1"),
+                                    proxy.serverPort()));
+    QSignalSpy ready(&provider, &ArtworkProvider::artworkReady);
+    provider.request(46);
+    auto *first = manager->findChild<QNetworkReply *>();
+    QVERIFY(first && first->isRunning());
+    provider.setEnabled(false);
+    QCOMPARE(first->error(), QNetworkReply::OperationCanceledError);
+    provider.setEnabled(true);
+    provider.request(46);
+    const auto replies = manager->findChildren<QNetworkReply *>();
+    QVERIFY(std::any_of(replies.begin(), replies.end(), [first](auto *reply) {
+        return reply != first && reply->isRunning();
+    }));
+    provider.setEnabled(false);
+    QCOMPARE(ready.count(), 0);
 }
 
 QTEST_GUILESS_MAIN(ArtworkTest)

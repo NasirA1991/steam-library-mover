@@ -320,7 +320,6 @@ void MainWindow::buildUi()
         "QPushButton#reviewButton:disabled { background: palette(button); color: palette(button-text); }"
         "QPushButton#reviewButton:focus { border: 1px solid palette(link); }"
         "QProgressBar#capacity { border: none; background: palette(mid); }"
-        "QProgressBar#capacity::chunk { background: palette(link); }"
         "QWidget#detailsPanel { background: palette(window); border-top: 1px solid palette(mid); }"
         "QToolButton#detailsToggle { border: none; color: palette(link); padding: 2px 4px; }"
         "QToolButton#detailsToggle:hover { background: palette(midlight); border-radius: 3px; }"
@@ -381,6 +380,7 @@ void MainWindow::buildUi()
     m_search->setMaximumWidth(320);
     top->addWidget(m_search, 1);
     rightLayout->addLayout(top);
+    m_headingSubtitle->setContentsMargins(12, 0, 12, 0);
     rightLayout->addWidget(m_headingSubtitle);
 
     auto *filterRow = new QHBoxLayout();
@@ -424,6 +424,13 @@ void MainWindow::buildUi()
     };
     auto *listButton = makeButton(QStringLiteral("listView"), QStringLiteral("List"));
     auto *gridButton = makeButton(QStringLiteral("gridView"), QStringLiteral("Grid"));
+    m_allVisible = new QCheckBox(QStringLiteral("All visible"), right);
+    m_allVisible->setObjectName(QStringLiteral("allVisible"));
+    m_allVisible->setToolTip(QStringLiteral("Check or uncheck all visible games. Hidden games keep their checks."));
+    connect(m_allVisible, &QCheckBox::clicked, this, [this] {
+        onHeaderClicked(GameTableModel::CheckColumn);
+    });
+    filterRow->addWidget(m_allVisible);
     filterRow->addStretch();
     m_selectionCount = new QLabel(right);
     m_selectionCount->setObjectName(QStringLiteral("selectionCount"));
@@ -450,6 +457,11 @@ void MainWindow::buildUi()
     m_model = new GameTableModel(this);
     m_table->setModel(m_model);
     connect(m_model, &GameTableModel::checkStateChanged, this, [this]() {
+        auto *selection = m_table->selectionModel();
+        for (const auto &index : selection->selectedRows(GameTableModel::CheckColumn)) {
+            if (index.data(Qt::CheckStateRole).toInt() != Qt::Checked)
+                selection->select(index, QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
+        }
         updateDestinationProjections();
         updateDetails();
         updateSummary();
@@ -492,13 +504,16 @@ void MainWindow::buildUi()
     m_table->setColumnWidth(GameTableModel::DriveColumn, 150);
     m_table->setColumnWidth(GameTableModel::StatusColumn, 100);
     m_table->setIconSize(QSize(48, 64));
-    m_table->horizontalHeader()->moveSection(GameTableModel::SizeColumn, GameTableModel::ColumnCount - 1);
 
     QSettings savedSettings;
     const QByteArray headerState =
         savedSettings.value(QStringLiteral("window/tableHeader")).toByteArray();
     if (!headerState.isEmpty())
         m_table->horizontalHeader()->restoreState(headerState);
+    // Upgrade the old default order without resetting saved widths or custom orders.
+    auto *header = m_table->horizontalHeader();
+    if (!header->sectionsMoved())
+        header->moveSection(header->visualIndex(GameTableModel::SizeColumn), header->count() - 1);
     const int savedSort = savedSettings.value(QStringLiteral("window/sortMode"),
                                               static_cast<int>(GameTableModel::SortMode::Name)).toInt();
     const bool savedAscending =
@@ -518,7 +533,7 @@ void MainWindow::buildUi()
     connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             [this](const QItemSelection &added) {
         if (!added.isEmpty()) {
-            const auto ids = selectedAppIds();
+            const auto ids = checkedAppIds();
             QSet<quint32> checked(ids.begin(), ids.end());
             for (const auto &range : added) {
                 for (int row = range.top(); row <= range.bottom(); ++row) {
@@ -570,6 +585,15 @@ void MainWindow::buildUi()
     stack->addWidget(m_table);
     m_grid = new GameGrid(m_model, stack);
     stack->addWidget(m_grid);
+    m_grid->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_grid, &QWidget::customContextMenuRequested, this, &MainWindow::showGameContextMenu);
+    connect(m_grid, &GameGrid::reviewRequested, this, [this](const QModelIndex &tile) {
+        if (!tile.isValid())
+            return;
+        m_model->setData(tile.siblingAtColumn(GameTableModel::CheckColumn), Qt::Checked,
+                         Qt::CheckStateRole);
+        reviewMove();
+    });
     connect(m_grid->selectionModel(), &QItemSelectionModel::currentChanged,
             this, [this](const QModelIndex &current) {
         if (current.isValid()) {
@@ -645,7 +669,7 @@ void MainWindow::buildUi()
     m_projectionLabel->setObjectName(QStringLiteral("transferProjection"));
     destinationBox->addWidget(m_projectionLabel);
     m_capacity = new QProgressBar(transfer);
-    m_capacity->setAccessibleName(QStringLiteral("Estimated destination usage after transfer"));
+    m_capacity->setAccessibleName(QStringLiteral("Estimated destination usage during payload copy"));
     m_capacity->setObjectName(QStringLiteral("capacity"));
     m_capacity->setTextVisible(false);
     m_capacity->setFixedHeight(5);
@@ -870,7 +894,8 @@ void MainWindow::populateLibraries()
     }
     auto *all = new QListWidgetItem(QStringLiteral("All games"));
     all->setData(Qt::UserRole, QString());
-    all->setData(ui::SubtitleRole, QStringLiteral("%1 games").arg(gameCount));
+    all->setData(ui::SubtitleRole, gameCount == 1 ? QStringLiteral("1 game")
+                                                : QStringLiteral("%1 games").arg(gameCount));
     all->setData(ui::UsagePercentRole, -1);
     all->setIcon(ui::allLibrariesIcon());
     all->setToolTip(QStringLiteral("Show games from every library"));
@@ -932,7 +957,7 @@ void MainWindow::populateDestinations()
 
 void MainWindow::updateDestinationProjections()
 {
-    const QVector<quint32> selected = selectedAppIds();
+    const QVector<quint32> selected = checkedAppIds();
     quint64 payload = 0;
     QSet<QString> selectedLibraries;
     for (quint32 appId : selected) {
@@ -973,8 +998,8 @@ void MainWindow::updateDestinationProjections()
         if (!reason.isEmpty())
             tooltip += QStringLiteral("\n\n%1").arg(reason);
         if (payload > 0) {
-            tooltip += QStringLiteral("\nEstimated payload after move: %1 (prefix/shadercache may "
-                                      "add more).")
+            tooltip += QStringLiteral("\nPayload to copy: %1. Review checks additional space for "
+                                      "prefixes, shader caches and Workshop files.")
                            .arg(slm::formatBytes(payload));
         }
         m_destination->setItemData(i, tooltip, Qt::ToolTipRole);
@@ -989,7 +1014,9 @@ void MainWindow::updateDestinationProjections()
     }
     if (m_destination->currentIndex() > 0) {
         const QModelIndex current = m_destination->model()->index(m_destination->currentIndex(), 0);
-        if (!(current.flags() & Qt::ItemIsEnabled)) {
+        // Keep an over-capacity destination visible so the user can see the shortfall.
+        if (!(current.flags() & Qt::ItemIsEnabled)
+            && selectedLibraries.contains(slm::canonicalOrAbsolute(selectedDestination()))) {
             const QSignalBlocker blocker(m_destination);
             m_destination->setCurrentIndex(0);
         }
@@ -1039,7 +1066,10 @@ void MainWindow::onShowToolsToggled(bool show)
 
 void MainWindow::showGameContextMenu(const QPoint &pos)
 {
-    const QModelIndex clicked = m_table->indexAt(pos);
+    QAbstractItemView *view = m_table;
+    if (sender() == m_grid)
+        view = m_grid;
+    const QModelIndex clicked = view->indexAt(pos);
     if (!clicked.isValid())
         return;
     bool ok = false;
@@ -1058,7 +1088,7 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
         return;
 
     QMenu menu(this);
-    const QVector<quint32> selected = selectedAppIds();
+    const QVector<quint32> selected = checkedAppIds();
     const QString moveLabel = selected.size() > 1
         ? QStringLiteral("Move %1 selected games to").arg(selected.size())
         : QStringLiteral("Move to");
@@ -1117,7 +1147,7 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
                 QUrl(QStringLiteral("https://www.protondb.com/app/%1").arg(game->appId)));
         });
     }
-    menu.exec(m_table->viewport()->mapToGlobal(pos));
+    menu.exec(view->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::applyDensity()
@@ -1140,7 +1170,7 @@ void MainWindow::onHeaderClicked(int section)
     GameTableModel::SortMode mode = GameTableModel::SortMode::Name;
     switch (section) {
     case GameTableModel::CheckColumn: {
-        const auto ids = selectedAppIds();
+        const auto ids = checkedAppIds();
         QSet<quint32> checked(ids.begin(), ids.end());
         const bool all = ids.size() - m_model->hiddenCheckedCount() == m_model->rowCount();
         for (int row = 0; row < m_model->rowCount(); ++row) {
@@ -1293,7 +1323,7 @@ void MainWindow::selectGamesByIds(const QList<quint32> &appIds)
     }
 }
 
-QVector<quint32> MainWindow::selectedAppIds() const
+QVector<quint32> MainWindow::checkedAppIds() const
 {
     return m_model ? m_model->checkedAppIds() : QVector<quint32>();
 }
@@ -1390,7 +1420,7 @@ void MainWindow::updateDetails()
                           .arg(slm::formatBytes(total));
         }
         html += QStringLiteral("<br><span style='color:%1'>Select a game for details, or drag "
-                               "games from the list onto a library to move them.</span>")
+                               "games onto a library to move them.</span>")
                     .arg(muted);
         if (m_detailsSummary)
             m_detailsSummary->setText(summary.isEmpty() ? QStringLiteral("Select a game")
@@ -1491,7 +1521,7 @@ void MainWindow::updateDetails()
 quint64 MainWindow::selectedPayloadBytes() const
 {
     quint64 total = 0;
-    for (quint32 appId : selectedAppIds()) {
+    for (quint32 appId : checkedAppIds()) {
         if (const slm::Game *game = m_scan.findGame(appId))
             total += game->sizeOnDisk;
     }
@@ -1506,7 +1536,7 @@ QString MainWindow::reviewBlockReason() const
         return QStringLiteral("Showing cached library data; wait for the refresh to finish.");
     if (m_moveThread || (m_moveProgress && !m_queueFinished))
         return QStringLiteral("A move queue is already running.");
-    const QVector<quint32> appIds = selectedAppIds();
+    const QVector<quint32> appIds = checkedAppIds();
     if (appIds.isEmpty())
         return QStringLiteral("Select one or more games first.");
     const QString destination = selectedDestination();
@@ -1536,7 +1566,7 @@ QString MainWindow::reviewBlockReason() const
 
 void MainWindow::updateSummary()
 {
-    const QVector<quint32> appIds = selectedAppIds();
+    const QVector<quint32> appIds = checkedAppIds();
     const quint64 payload = selectedPayloadBytes();
     if (appIds.isEmpty()) {
         m_summary->setText(QStringLiteral("Select games to transfer"));
@@ -1550,6 +1580,10 @@ void MainWindow::updateSummary()
     }
     const int hidden = m_model->hiddenCheckedCount();
     const int visible = m_model->rowCount();
+    const int checkedVisible = appIds.size() - hidden;
+    m_allVisible->setEnabled(visible > 0);
+    m_allVisible->setCheckState(checkedVisible == 0 ? Qt::Unchecked
+        : checkedVisible == visible ? Qt::Checked : Qt::PartiallyChecked);
     QString count = visible == 1 ? QStringLiteral("1 game") : QStringLiteral("%1 games").arg(visible);
     if (!appIds.isEmpty())
         count += QStringLiteral(" · %1 selected").arg(appIds.size());
@@ -1572,28 +1606,34 @@ void MainWindow::updateSummary()
             m_sourceSummary->setText(
                 QStringLiteral("From %1").arg(sources.join(QStringLiteral(" + "))));
     }
+    m_sourceSummary->setToolTip(m_sourceSummary->text());
     const slm::Library *destinationLibrary = libraryFor(selectedDestination());
     m_capacity->setVisible(destinationLibrary && destinationLibrary->mount.totalBytes > 0);
-    if (destinationLibrary && destinationLibrary->mount.totalBytes > 0) {
+    if (!destinationLibrary) {
+        m_projectionLabel->setText(QStringLiteral("No drive selected"));
+    } else {
+        // Even a same-volume transfer copies before removing the original.
         const auto &mount = destinationLibrary->mount;
         const quint64 left = mount.freeBytes - qMin(payload, mount.freeBytes);
-        m_capacity->setValue(qBound(0, qRound(100.0 * (1.0 - double(left) / mount.totalBytes)), 100));
-    }
-    if (m_projectionLabel) {
-        if (!destinationLibrary) {
-            m_projectionLabel->setText(QStringLiteral("No drive selected"));
-        } else {
-            const quint64 remaining = destinationLibrary->mount.freeBytes > payload
-                ? destinationLibrary->mount.freeBytes - payload : 0;
-            m_projectionLabel->setText(
-                payload > 0
-                    ? QStringLiteral("~%1 free after move").arg(slm::formatBytes(remaining))
-                    : QStringLiteral("%1 free")
-                          .arg(slm::formatBytes(destinationLibrary->mount.freeBytes)));
+        const bool over = payload > mount.freeBytes;
+        if (over)
+            m_projectionLabel->setText(QStringLiteral("Payload short by %1")
+                                           .arg(slm::formatBytes(payload - mount.freeBytes)));
+        else if (payload)
+            m_projectionLabel->setText(QStringLiteral("~%1 free during payload copy")
+                                           .arg(slm::formatBytes(left)));
+        else
+            m_projectionLabel->setText(QStringLiteral("%1 free").arg(slm::formatBytes(left)));
+        if (mount.totalBytes) {
+            const int used = qBound(0, qRound(100.0 * (1.0 - double(left) / mount.totalBytes)), 100);
+            m_capacity->setValue(used);
+            const QString color = over || used >= 95 ? QStringLiteral("#ce4545")
+                : used >= 80 ? QStringLiteral("#c68b19") : QStringLiteral("palette(link)");
+            m_capacity->setStyleSheet(QStringLiteral("QProgressBar::chunk { background: %1; }").arg(color));
         }
     }
     if (m_clearSelection)
-        m_clearSelection->setVisible(!appIds.isEmpty());
+        m_clearSelection->setEnabled(!appIds.isEmpty());
     QStringList details;
     details << QStringLiteral("%1 selected").arg(appIds.size());
     details << QStringLiteral("Payload: %1")
@@ -1606,16 +1646,9 @@ void MainWindow::updateSummary()
         details << QStringLiteral("Destination: %1 (%2 free)")
                        .arg(ui::driveDisplayName(*destinationLibrary),
                             slm::formatBytes(destinationLibrary->mount.freeBytes));
-        if (const quint64 payload = selectedPayloadBytes(); payload > 0) {
-            const quint64 remaining = destinationLibrary->mount.freeBytes > payload
-                ? destinationLibrary->mount.freeBytes - payload : 0;
-            details << QStringLiteral("Destination after move: ~%1 free")
-                           .arg(slm::formatBytes(remaining));
-            details << QStringLiteral("Space recovered on source after cleanup: %1")
-                           .arg(slm::formatBytes(payload));
-        }
-        details << QStringLiteral("Copy/verify temporarily needs destination space for the "
-                                  "payload plus prefix/shadercache when those are moved.");
+        details << m_projectionLabel->text();
+        details << QStringLiteral("Payload only. Review checks prefixes, shader caches and Workshop "
+                                  "files. Same-drive copies need space until the source is cleaned up.");
     }
     const QString blockReason = reviewBlockReason();
     m_reviewButton->setEnabled(blockReason.isEmpty());
@@ -1624,7 +1657,10 @@ void MainWindow::updateSummary()
                                    : blockReason);
     if (!blockReason.isEmpty())
         details.prepend(blockReason);
-    m_summary->setToolTip(details.join(QLatin1Char('\n')));
+    const auto tooltip = details.join(QLatin1Char('\n'));
+    m_capacity->setToolTip(tooltip);
+    m_projectionLabel->setToolTip(tooltip);
+    m_summary->setToolTip(tooltip);
 }
 
 void MainWindow::updateSteamBanner()
@@ -1673,7 +1709,7 @@ void MainWindow::applySteamStatus(bool running)
         setBannerMessage(
             QStringLiteral("✓ Steam is closed"),
             QStringLiteral("#2e8b57"), true);
-        m_banner->setToolTip(
+        m_closedStatus->setToolTip(
             QStringLiteral("Steam is closed. Moves copy and verify the game, then switch the "
                            "manifest atomically. Close all Proton/Wine games before starting."));
         m_quitSteamAction->setEnabled(false);
@@ -1683,8 +1719,12 @@ void MainWindow::applySteamStatus(bool running)
 
 void MainWindow::setBannerMessage(const QString &text, const QString &accent, bool compact)
 {
-    if (m_closedStatus)
+    if (m_closedStatus) {
         m_closedStatus->setText(compact ? text : QString());
+        m_closedStatus->setToolTip(QString());
+        m_closedStatus->setStyleSheet(compact ? QStringLiteral("color: %1").arg(
+            ui::isDarkTheme() ? QStringLiteral("#78dba1") : QStringLiteral("#19673b")) : QString());
+    }
     m_banner->setHidden(compact);
     m_banner->setText(text);
     m_banner->setContentsMargins(compact ? 8 : 12, compact ? 1 : 8, compact ? 8 : 12,
@@ -1740,9 +1780,12 @@ void MainWindow::refreshTheme()
         if (path.isEmpty()) {
             item->setIcon(ui::allLibrariesIcon());
         } else if (const slm::Library *library = libraryFor(path)) {
-            item->setIcon(QIcon());
-            item->setData(ui::TypeColorRole, ui::driveTypeColor(*library));
+            item->setIcon(ui::driveIcon(*library));
         }
+    }
+    for (int i = 1; i < m_destination->count(); ++i) {
+        if (const auto *library = libraryFor(m_destination->itemData(i).toString()))
+            m_destination->setItemIcon(i, ui::driveIcon(*library));
     }
     setWindowIcon(QIcon::fromTheme(QStringLiteral("steam-library-mover")));
     updateSteamBanner();
@@ -1807,7 +1850,7 @@ void MainWindow::reviewMove()
                                                 "games."));
         return;
     }
-    const QVector<quint32> appIds = selectedAppIds();
+    const QVector<quint32> appIds = checkedAppIds();
     if (appIds.isEmpty()) {
         QMessageBox::information(this, QStringLiteral("No games selected"),
                                  QStringLiteral("Select one or more games first."));
@@ -2172,15 +2215,18 @@ void MainWindow::finishMoveQueue(const QString &stopReason)
     slm::JournalStore::pruneFinished(20);
 
     int succeeded = 0;
+    int warnings = 0;
     int failed = 0;
     int cancelled = 0;
     QStringList errors;
     QStringList details;
     QStringList backups;
     for (const slm::MoveResult &result : m_batchResults) {
-        if (result.ok)
+        if (result.ok) {
             ++succeeded;
-        else if (result.cancelled)
+            if (!result.cleanupErrors.isEmpty())
+                ++warnings;
+        } else if (result.cancelled)
             ++cancelled;
         else
             ++failed;
@@ -2224,13 +2270,14 @@ void MainWindow::finishMoveQueue(const QString &stopReason)
     if (!backups.isEmpty())
         details << QStringLiteral("Source backups:") << backups;
 
+    if (warnings)
+        summary += QStringLiteral(" Check the cleanup or journal warnings in Show Details.");
     const QString notificationBody = summary;
     ui::sendDesktopNotification(QStringLiteral("Steam Library Mover"), notificationBody);
 
     QMessageBox box(this);
     box.setWindowTitle(QStringLiteral("Steam Library Mover"));
-    box.setIcon(failed > 0 ? QMessageBox::Warning
-                           : (succeeded > 0 ? QMessageBox::Information : QMessageBox::Information));
+    box.setIcon(failed || warnings ? QMessageBox::Warning : QMessageBox::Information);
     box.setText(summary);
     if (!errors.isEmpty())
         box.setDetailedText((details + errors).join(QLatin1Char('\n')));
@@ -2769,6 +2816,7 @@ void MainWindow::showRecovery()
         QString reason;
         const bool canResume = !operation.isEmpty()
             && slm::MoveExecutor::canResume(operation, &reason);
+        rollback->setEnabled(!operation.isEmpty());
         recoveryStatus->setText(reason.isEmpty() ? QString()
             : QStringLiteral("Cannot resume: %1").arg(reason));
         resume->setEnabled(canResume);
@@ -2776,6 +2824,8 @@ void MainWindow::showRecovery()
                                      : reason);
     };
     connect(table, &QTableWidget::itemSelectionChanged, &dialog, refreshActions);
+    if (!operations.isEmpty())
+        table->selectRow(0);
     refreshActions();
     connect(viewLog, &QPushButton::clicked, &dialog, [&]() {
         const QJsonObject operation = selectedOperation();
@@ -2901,6 +2951,7 @@ void MainWindow::showRecovery()
         QProgressDialog progress(QStringLiteral("Checking source files and rolling back…"),
                                  QStringLiteral("Cancel checks"), 0, 0, &dialog);
         progress.setWindowModality(Qt::WindowModal);
+        // Keep the dialog and result storage alive through cancellation and shutdown.
         QEventLoop loop;
         auto *worker = QThread::create([&]() {
             restored = slm::MoveExecutor::rollbackOperation(operation, &error, [] {

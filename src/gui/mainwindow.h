@@ -15,6 +15,7 @@
 
 class QAction;
 class QComboBox;
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QProgressDialog;
@@ -100,7 +101,7 @@ private:
     void finishMoveQueue(const QString &stopReason);
     bool refreshRemainingSnapshots(QString *error = nullptr);
     void selectGamesByIds(const QList<quint32> &appIds);
-    QVector<quint32> selectedAppIds() const;
+    QVector<quint32> checkedAppIds() const;
     QString selectedDestination() const;
     const slm::Game *selectedGame() const;
     const slm::Library *libraryFor(const QString &path) const;
@@ -123,6 +124,7 @@ private:
     QLabel *m_sourceSummary = nullptr;
     QLabel *m_projectionLabel = nullptr;
     QProgressBar *m_capacity = nullptr;
+    QCheckBox *m_allVisible = nullptr;
     GameGrid *m_grid = nullptr;
     QToolButton *m_clearSelection = nullptr;
     QWidget *m_detailsPanel = nullptr;

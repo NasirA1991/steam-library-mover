@@ -23,7 +23,11 @@ GameTableView::GameTableView(QWidget *parent)
 void GameTableView::startDrag(Qt::DropActions supportedActions)
 {
     Q_UNUSED(supportedActions);
-    const QModelIndexList rows = selectionModel()->selectedRows();
+    startGameDrag(this, selectionModel()->selectedRows(GameTableModel::NameColumn));
+}
+
+void startGameDrag(QWidget *source, const QModelIndexList &rows)
+{
     if (rows.isEmpty())
         return;
 
@@ -44,7 +48,7 @@ void GameTableView::startDrag(Qt::DropActions supportedActions)
     auto *mime = new QMimeData();
     mime->setData(kAppIdsMime, ids.join(QLatin1Char(',')).toUtf8());
     mime->setText(QStringLiteral("Steam games: %1").arg(names.join(QStringLiteral(", "))));
-    auto *drag = new QDrag(this);
+    auto *drag = new QDrag(source);
     drag->setMimeData(mime);
     drag->exec(Qt::CopyAction);
 }

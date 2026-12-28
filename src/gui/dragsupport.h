@@ -5,6 +5,8 @@
 #include <QListWidget>
 #include <QTableView>
 
+void startGameDrag(QWidget *source, const QModelIndexList &rows);
+
 class GameTableView : public QTableView
 {
     Q_OBJECT

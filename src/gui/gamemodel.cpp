@@ -162,7 +162,7 @@ void GameTableModel::setCheckedAppIds(const QSet<quint32> &appIds)
     emit headerDataChanged(Qt::Horizontal, CheckColumn, CheckColumn);
     if (!m_visible.isEmpty()) {
         emit dataChanged(index(0, CheckColumn), index(m_visible.size() - 1, ColumnCount - 1),
-                         {Qt::CheckStateRole, Qt::BackgroundRole});
+                         {Qt::CheckStateRole, Qt::BackgroundRole, Qt::AccessibleTextRole});
     }
 }
 
@@ -380,6 +380,9 @@ QVariant GameTableModel::data(const QModelIndex &index, int role) const
         return {};
     const slm::Game &game = m_visible.at(index.row());
 
+    if (role == Qt::AccessibleTextRole && index.column() == NameColumn)
+        return m_checked.contains(game.appId) ? QStringLiteral("%1, checked").arg(game.name)
+                                              : QStringLiteral("%1, unchecked").arg(game.name);
     if (role == Qt::BackgroundRole && m_checked.contains(game.appId)) {
         QColor tint = QApplication::palette().color(QPalette::Highlight);
         tint.setAlpha(42);
@@ -517,7 +520,7 @@ bool GameTableModel::setData(const QModelIndex &index, const QVariant &value, in
     else
         m_checked.remove(appId);
     emit dataChanged(index, index.siblingAtColumn(ColumnCount - 1),
-                     {Qt::CheckStateRole, Qt::BackgroundRole});
+                     {Qt::CheckStateRole, Qt::BackgroundRole, Qt::AccessibleTextRole});
     emit headerDataChanged(Qt::Horizontal, CheckColumn, CheckColumn);
     emit checkStateChanged();
     return true;
