@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "executor.h"
 
+#include "appmanifest.h"
 #include "copyengine.h"
 #include "fileops.h"
 #include "filetree.h"
@@ -99,27 +100,6 @@ bool isDirectoryNoFollow(const QString &path)
     return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
 }
 
-// Remove leftover .slm-part-*/.slm-link-* temporaries from an interrupted copy
-// once the component verifies clean (verification ignores them, so they would
-// otherwise stay in the destination tree forever).
-void removeStrayTempFiles(const QString &root, Logger &logger)
-{
-    const FileTree tree = FileTree::scan(root);
-    if (!tree.ok)
-        return;
-    for (const FileEntry &entry : tree.entries) {
-        if (entry.type != FileEntryType::File)
-            continue;
-        const QString name = QFileInfo(entry.relativePath).fileName();
-        if (!name.startsWith(QStringLiteral(".slm-part-"))
-            && !name.startsWith(QStringLiteral(".slm-link-")))
-            continue;
-        const QString path = root + QLatin1Char('/') + entry.relativePath;
-        if (::unlink(QFile::encodeName(path).constData()) == 0)
-            logger.write(QStringLiteral("Removed stray temporary file %1").arg(path));
-    }
-}
-
 // Resolve where a library's compatdata actually lives: the symlink target for
 // a linked library, or the real directory. Prefix destinations legitimately
 // live under this path even when it is outside the library itself.
@@ -132,6 +112,33 @@ QString resolvedCompatDataTarget(const QString &libraryPath)
     if (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))
         return canonicalOrAbsolute(compatPath);
     return {};
+}
+
+// A failed verification can indicate source loss. Never discard the
+// destination for a retry or rollback if the planned source size has changed.
+bool sourceSizeIntact(const Component &component, QString *error)
+{
+    quint64 bytes = 0;
+    if (component.kind == ComponentKind::WorkshopManifest) {
+        const auto data = fsutil::readFile(component.source, 32 * 1024 * 1024, error);
+        if (!data)
+            return false;
+        bytes = static_cast<quint64>(data->size());
+    } else {
+        const FileTree tree = FileTree::scan(component.source);
+        if (!tree.ok) {
+            if (error)
+                *error = tree.error;
+            return false;
+        }
+        bytes = tree.uniqueBytes;
+    }
+    if (bytes == component.bytes)
+        return true;
+    if (error)
+        *error = QStringLiteral("Source changed since planning. Destination preserved for recovery: %1")
+                     .arg(component.destination);
+    return false;
 }
 
 bool removeSourcePayload(const QString &path, quint32 appId, const QString &destination,
@@ -299,7 +306,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         journal.insert(QStringLiteral("phase"), phaseKey(phase));
         if (!message.isEmpty())
             journal.insert(QStringLiteral("message"), message);
-        writeJournal();
+        return writeJournal();
     };
     auto fail = [&](const QString &message) -> MoveResult {
         journal.insert(QStringLiteral("state"), QStringLiteral("failed"));
@@ -373,10 +380,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
     std::mutex monitorMutex;
     QString monitorError;
     bool monitorTriggered = false;
-    const auto checkProcesses = [&]() -> bool {
+    const auto checkProcesses = [&](bool force = false) -> bool {
         if (monitorTriggered)
             return false;
-        if (processClock.elapsed() < 30000)
+        if (!force && processClock.elapsed() < 30000)
             return true;
         processClock.restart();
         const ProcessUsage usage = inspectProcesses(monitorPrefixes, monitorGameDirs);
@@ -448,7 +455,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                                plan.options.fullVerify
                                                    ? QStringLiteral(" (full checksum)")
                                                    : QString());
-        auto verifyComponent = [&](QString *verifyError) -> bool {
+        auto verifyComponent = [&](QString *verifyError, QStringList *strayTemps = nullptr) -> bool {
             if (component.kind == ComponentKind::WorkshopManifest) {
                 const auto sourceData = fsutil::readFile(component.source, 32 * 1024 * 1024, verifyError);
                 if (!sourceData)
@@ -478,7 +485,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                     emitProgress(progress, Phase::Verifying, verifyMessage, currentFile,
                                  bytesVerified, verifyTotal);
                 },
-                plan.options.fullVerify ? &copyHashes : nullptr, nullptr, &verifiedSourceBytes);
+                plan.options.fullVerify ? &copyHashes : nullptr, nullptr, &verifiedSourceBytes,
+                strayTemps);
         };
         const auto planSizeMatches = [&](quint64 actual) {
             if (actual == component.bytes)
@@ -506,7 +514,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                  QStringLiteral("Copying %1").arg(componentKindName(component.kind)),
                                  currentFile, offset + bytesInTree, plan.totalBytes);
                 },
-                abortRequested, &copiedBytes, copyError, paused, &copyHashes);
+                abortRequested, &copiedBytes, copyError, paused,
+                plan.options.fullVerify ? &copyHashes : nullptr);
         };
 
         if (pathExistsNoFollow(component.destination)) {
@@ -516,14 +525,20 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                 .arg(component.destination));
             }
             QString verifyError;
-            if (verifyComponent(&verifyError)) {
+            QStringList strayTemps;
+            if (verifyComponent(&verifyError, &strayTemps)) {
                 if (!planSizeMatches(verifiedSourceBytes)) {
                     logger.write(QStringLiteral("Resume: %1").arg(stateError));
                     return fail(stateError);
                 }
                 logger.write(QStringLiteral("Resume: reusing verified %1 at %2")
                                  .arg(componentKindName(component.kind), component.destination));
-                removeStrayTempFiles(component.destination, logger);
+                for (const QString &relative : strayTemps) {
+                    const QString path = joinPath(component.destination, relative);
+                    if (::unlink(QFile::encodeName(path).constData()) != 0 && errno != ENOENT)
+                        return fail(QStringLiteral("Cannot remove stray temporary file %1").arg(path));
+                    logger.write(QStringLiteral("Removed stray temporary file %1").arg(path));
+                }
                 offset += component.bytes;
                 notify(phase, QStringLiteral("Reused verified %1")
                                   .arg(componentKindName(component.kind)),
@@ -534,6 +549,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                 return abortResult();
             logger.write(QStringLiteral("Resume: existing %1 failed verification (%2); recopying")
                              .arg(componentKindName(component.kind), verifyError));
+            if (!sourceSizeIntact(component, &stateError))
+                return fail(stateError);
+            if (abortRequested())
+                return abortResult();
             if (!fsutil::removeTree(component.destination, &stateError))
                 return fail(QStringLiteral("Cannot remove incomplete destination: %1").arg(stateError));
         }
@@ -558,6 +577,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             // destination that failed verification in an earlier attempt.
             logger.write(QStringLiteral("Verification failed for %1: %2; recopying once")
                              .arg(component.destination, stateError));
+            if (!sourceSizeIntact(component, &stateError))
+                return fail(stateError);
+            if (abortRequested())
+                return abortResult();
             if (!fsutil::removeTree(component.destination, &stateError))
                 return fail(QStringLiteral("Cannot remove failed destination: %1").arg(stateError));
             setPhase(phase, QStringLiteral("Repairing %1").arg(componentKindName(component.kind)));
@@ -634,7 +657,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
     const auto manifestData = fsutil::readFile(plan.game.manifestPath, 8 * 1024 * 1024, &stateError);
     if (!manifestData)
         return fail(QStringLiteral("Cannot read source manifest: %1").arg(stateError));
-    setPhase(Phase::WritingManifest, QStringLiteral("Writing destination manifest"));
+    if (QCryptographicHash::hash(*manifestData, QCryptographicHash::Sha256) != plan.snapshot.manifestHash)
+        return fail(QStringLiteral("Source manifest changed before commit"));
+    if (!setPhase(Phase::WritingManifest, QStringLiteral("Writing destination manifest")))
+        return fail(QStringLiteral("Cannot journal the manifest commit"));
     if (!fsutil::ensureDir(QFileInfo(manifestComponent->destination).absolutePath(), &stateError))
         return fail(stateError);
     if (!fsutil::writeFileAtomic(manifestComponent->destination, *manifestData, 0644, &stateError))
@@ -642,7 +668,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
     notify(Phase::WritingManifest, QStringLiteral("Manifest written"), manifestComponent->destination,
          plan.totalBytes);
 
-    setPhase(Phase::UpdatingVdf, QStringLiteral("Updating library database"));
+    if (!setPhase(Phase::UpdatingVdf, QStringLiteral("Updating library database")))
+        return fail(QStringLiteral("Cannot journal the library database update"));
     const QString vdfBackup = joinPath(JournalStore::backupDir(opId), QStringLiteral("libraryfolders.vdf"));
     LibraryFoldersFile libraryFile;
     if (!libraryFile.load(plan.libraryFoldersPath, &stateError)) {
@@ -663,18 +690,29 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         return fail(QStringLiteral("Cannot update library database: %1").arg(stateError));
     }
     if (!libraryFile.save(&stateError)) {
-        QFile::remove(manifestComponent->destination);
+        // A directory sync can fail after the database rename succeeded.
+        // Keep both manifests if we cannot confirm the original is still live.
+        const auto live = fsutil::readFile(plan.libraryFoldersPath, 32 * 1024 * 1024);
+        if (live && QCryptographicHash::hash(*live, QCryptographicHash::Sha256) == plan.snapshot.vdfHash)
+            QFile::remove(manifestComponent->destination);
         return fail(QStringLiteral("Cannot save library database: %1").arg(stateError));
     }
     notify(Phase::UpdatingVdf, QStringLiteral("Library database updated"), QString(), plan.totalBytes);
 
-    setPhase(Phase::RemovingSourceManifest, QStringLiteral("Removing source manifest"));
+    if (!setPhase(Phase::RemovingSourceManifest, QStringLiteral("Removing source manifest")))
+        return fail(QStringLiteral("Cannot journal source manifest removal. Roll back before retrying."));
+    if (fsutil::readFile(plan.game.manifestPath, 8 * 1024 * 1024) != manifestData
+        || fsutil::readFile(manifestComponent->destination, 8 * 1024 * 1024) != manifestData
+        || fsutil::readFile(plan.libraryFoldersPath, 32 * 1024 * 1024) != libraryFile.raw()) {
+        return fail(QStringLiteral("Steam metadata changed during commit. Both payloads were kept for recovery."));
+    }
     if (!QFile::remove(plan.game.manifestPath)) {
         // Best effort: restore the old VDF and remove the destination manifest so the
         // source installation remains authoritative.
         const auto backup = fsutil::readFile(vdfBackup, 32 * 1024 * 1024, nullptr);
-        if (backup)
-            fsutil::writeFileAtomic(plan.libraryFoldersPath, *backup, 0644, nullptr);
+        if (!backup || !fsutil::writeFileAtomic(plan.libraryFoldersPath, *backup, 0644, &stateError))
+            return fail(QStringLiteral("Cannot remove the source manifest or restore the library database. "
+                                       "Both copies were kept for recovery. %1").arg(stateError));
         QFile::remove(manifestComponent->destination);
         return fail(QStringLiteral("Cannot remove the source manifest. The library database was "
                                    "restored; source data is intact."));
@@ -686,29 +724,20 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                            : QStringLiteral("Removing source payload"));
     QStringList cleanupErrors;
     QStringList backupPaths;
-    bool cleanupAllowed = false;
-    {
-        std::lock_guard<std::mutex> lock(monitorMutex);
-        cleanupAllowed = checkProcesses();
-        if (!cleanupAllowed) {
-            cleanupErrors.append(monitorError);
-            logger.write(QStringLiteral("Cleanup skipped: %1").arg(monitorError));
-        }
-    }
     for (const Component &component : plan.components) {
-        if (!cleanupAllowed)
-            break;
         if (component.kind == ComponentKind::Manifest || component.skip)
             continue;
+        // Never rely on the throttled copy-loop check for destructive cleanup.
+        if (!checkProcesses(true)) {
+            cleanupErrors.append(monitorError);
+            logger.write(QStringLiteral("Cleanup skipped: %1").arg(monitorError));
+            break;
+        }
         QString cleanupError;
         if (!removeSourcePayload(component.source, plan.game.appId, component.destination,
                                  plan.options.keepSourceBackup, &backupPaths, &cleanupError)) {
             cleanupErrors.append(QStringLiteral("%1: %2").arg(component.source, cleanupError));
             logger.write(QStringLiteral("Cleanup warning: %1").arg(cleanupError));
-        }
-        {
-            std::lock_guard<std::mutex> lock(monitorMutex);
-            cleanupAllowed = checkProcesses();
         }
     }
 
@@ -777,11 +806,48 @@ MovePlan MoveExecutor::planFromJournal(const QJsonObject &journal, QString *erro
         return fail(QStringLiteral("Journal has no components to resume"));
     quint64 total = 0;
     quint64 gameBytes = 0;
-    bool hasManifest = false;
+    const auto id = journal.value(QStringLiteral("appId")).toInteger();
+    if (id <= 0 || id > std::numeric_limits<quint32>::max()
+        || !isSafeInstallDirName(plan.game.installDir)
+        || QFileInfo(manifest).fileName() != manifestBackupName(plan.game.appId)
+        || QFileInfo(vdf).fileName() != QStringLiteral("libraryfolders.vdf")
+        || sourceLibrary.contains(QChar(0)) || destLibrary.contains(QChar(0))
+        || vdf.contains(QChar(0)) || manifest.contains(QChar(0)))
+        return fail(QStringLiteral("Invalid game or library metadata in journal"));
+
+    const auto sourceManifest = loadAppManifest(manifest);
+    if (!sourceManifest.ok || sourceManifest.manifest.appId != plan.game.appId
+        || sourceManifest.manifest.installDir != plan.game.installDir)
+        return fail(QStringLiteral("Journal game does not match the source manifest"));
+    plan.game.sizeOnDisk = sourceManifest.manifest.sizeOnDisk;
+
+    // Recovery can remove entire trees. Bind both ends to the planned app,
+    // including the resolved compatdata roots used by shared Proton prefixes.
+    const auto expectedPath = [&](const QString &library, ComponentKind kind) -> QString {
+        const QString apps = joinPath(library, QStringLiteral("steamapps"));
+        switch (kind) {
+        case ComponentKind::Game:
+            return joinPath(apps, QStringLiteral("common/") + plan.game.installDir);
+        case ComponentKind::Manifest:
+            return joinPath(apps, manifestBackupName(plan.game.appId));
+        case ComponentKind::Prefix: {
+            const QString root = resolvedCompatDataTarget(library);
+            return root.isEmpty() ? QString() : joinPath(root, QString::number(id));
+        }
+        case ComponentKind::ShaderCache:
+            return joinPath(apps, QStringLiteral("shadercache/%1").arg(id));
+        case ComponentKind::WorkshopContent:
+            return joinPath(apps, QStringLiteral("workshop/content/%1").arg(id));
+        case ComponentKind::WorkshopManifest:
+            return joinPath(apps, QStringLiteral("workshop/appworkshop_%1.acf").arg(id));
+        }
+        return {};
+    };
+    QSet<int> seen;
     for (const QJsonValue &value : components) {
         const QJsonObject object = value.toObject();
         Component component;
-        const int kind = object.value(QStringLiteral("kind")).toInt();
+        const int kind = object.value(QStringLiteral("kind")).toInt(-1);
         if (kind < static_cast<int>(ComponentKind::Game)
             || kind > static_cast<int>(ComponentKind::WorkshopManifest)) {
             return fail(QStringLiteral("Journal component has an invalid kind"));
@@ -799,8 +865,26 @@ MovePlan MoveExecutor::planFromJournal(const QJsonObject &journal, QString *erro
                 || !QDir::isAbsolutePath(component.destination))) {
             return fail(QStringLiteral("Journal component has an invalid source or destination path"));
         }
-        if (component.kind == ComponentKind::Manifest)
-            hasManifest = true;
+        if (seen.contains(kind) || (component.skip && component.kind != ComponentKind::Prefix)
+            || object.value(QStringLiteral("bytes")).toInteger(-1) < 0)
+            return fail(QStringLiteral("Invalid or duplicate journal component"));
+        seen.insert(kind);
+        if (!component.skip) {
+            const auto matches = [&](const QString &path, const QString &library) {
+                const QString expected = expectedPath(library, component.kind);
+                if (expected.isEmpty() || path != expected || QFileInfo(path).isSymLink())
+                    return false;
+                // Reject redirected parents even if the leaf does not exist yet.
+                const QString base = component.kind == ComponentKind::Prefix
+                    ? resolvedCompatDataTarget(library) : library;
+                const QString suffix = path.mid(base.size());
+                return canonicalOrAbsolute(QFileInfo(path).absolutePath())
+                    == QFileInfo(canonicalOrAbsolute(base) + suffix).absolutePath();
+            };
+            if (!matches(component.source, sourceLibrary) || !matches(component.destination, destLibrary)
+                || samePath(component.source, component.destination))
+                return fail(QStringLiteral("Journal component paths do not match this game's libraries"));
+        }
         if (!component.skip && component.kind != ComponentKind::Manifest) {
             if (std::numeric_limits<quint64>::max() - total < component.bytes)
                 return fail(QStringLiteral("Journal component sizes overflow"));
@@ -810,10 +894,12 @@ MovePlan MoveExecutor::planFromJournal(const QJsonObject &journal, QString *erro
             gameBytes = component.bytes;
         plan.components.append(component);
     }
-    if (!hasManifest)
-        return fail(QStringLiteral("Journal has no manifest component"));
+    if (!seen.contains(static_cast<int>(ComponentKind::Manifest))
+        || !seen.contains(static_cast<int>(ComponentKind::Game)))
+        return fail(QStringLiteral("Journal is missing the game or manifest component"));
     plan.totalBytes = total;
-    plan.game.sizeOnDisk = gameBytes;
+    if (gameBytes > 0)
+        plan.game.sizeOnDisk = gameBytes;
     return plan;
 }
 
@@ -1039,8 +1125,11 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
                 prefixes.append(source);
             if (!destination.isEmpty())
                 prefixes.append(destination);
-        } else if (kind == static_cast<int>(ComponentKind::Game) && !destination.isEmpty()) {
-            gameDirs.append(destination);
+        } else if (kind == static_cast<int>(ComponentKind::Game)) {
+            if (!source.isEmpty())
+                gameDirs.append(source);
+            if (!destination.isEmpty())
+                gameDirs.append(destination);
         }
     }
 
@@ -1077,7 +1166,7 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
 
     const QString backup = journal.value(QStringLiteral("backupDir")).toString();
     const QString operationsRoot = canonicalOrAbsolute(JournalStore::operationsDir());
-    if (backup.isEmpty()
+    if (backup.isEmpty() || backup != JournalStore::backupDir(opId)
         || !pathIsWithin(canonicalOrAbsolute(backup), operationsRoot)) {
         if (error)
             *error = QStringLiteral("Refusing rollback: journal backup path escapes the state directory");
@@ -1095,35 +1184,61 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error)
     const auto data = fsutil::readFile(vdfBackup, 32 * 1024 * 1024, error);
     if (!data)
         return false;
-    if (!fsutil::writeFileAtomic(vdf, *data, 0644, error))
+    QString parseError;
+    const MovePlan plan = planFromJournal(journal, &parseError);
+    if (!parseError.isEmpty()) {
+        if (error)
+            *error = parseError;
         return false;
+    }
+    const auto current = fsutil::readFile(vdf, 32 * 1024 * 1024, error);
+    if (!current)
+        return false;
+    const auto originalManifest = fsutil::readFile(
+        joinPath(backup, manifestBackupName(plan.game.appId)), 8 * 1024 * 1024, error);
+    if (!originalManifest)
+        return false;
+    const auto liveManifest = fsutil::readFile(sourceManifest, 8 * 1024 * 1024, error);
+    const Component *manifest = plan.findComponent(ComponentKind::Manifest);
+    if (!liveManifest || *liveManifest != *originalManifest
+        || (pathExistsNoFollow(manifest->destination)
+            && fsutil::readFile(manifest->destination, 8 * 1024 * 1024) != originalManifest)) {
+        if (error)
+            *error = QStringLiteral("Refusing rollback because a game manifest changed");
+        return false;
+    }
+    for (const Component &component : plan.components) {
+        if (!component.skip && component.kind != ComponentKind::Manifest
+            && pathExistsNoFollow(component.destination) && !sourceSizeIntact(component, error))
+            return false;
+    }
+    if (*current != *data) {
+        // Replay the single planned edit in memory. Restoring an older snapshot
+        // over unrelated Steam changes would lose other games' registrations.
+        LibraryFoldersFile expected;
+        if ((phase != phaseName(Phase::UpdatingVdf) && phase != phaseName(Phase::RemovingSourceManifest))
+            || !expected.load(vdfBackup)
+            || !expected.moveApp(plan.game.appId, plan.sourceLibraryPath, plan.destLibraryPath,
+                                 plan.game.sizeOnDisk)
+            || expected.raw() != *current) {
+            if (error)
+                *error = QStringLiteral("Refusing rollback because libraryfolders.vdf changed independently");
+            return false;
+        }
+        if (!fsutil::writeFileAtomic(vdf, *data, 0644, error))
+            return false;
+    }
 
     QStringList failures;
-    for (const QJsonValue &value : components) {
-        const QJsonObject component = value.toObject();
-        if (component.value(QStringLiteral("skip")).toBool())
-            continue;
-        const int kind = component.value(QStringLiteral("kind")).toInt();
-        if (kind == static_cast<int>(ComponentKind::Manifest))
-            continue;
-        const QString destination = component.value(QStringLiteral("destination")).toString();
-        if (destination.isEmpty())
+    for (const Component &component : plan.components) {
+        if (component.skip || component.kind == ComponentKind::Manifest)
             continue;
         QString removeError;
-        if (!fsutil::removeTree(destination, &removeError))
+        if (!fsutil::removeTree(component.destination, &removeError))
             failures.append(removeError);
     }
 
-    const QJsonObject manifestComponent = [&]() {
-        for (const QJsonValue &value : components) {
-            const QJsonObject object = value.toObject();
-            if (object.value(QStringLiteral("kind")).toInt() == static_cast<int>(ComponentKind::Manifest))
-                return object;
-        }
-        return QJsonObject();
-    }();
-    const QString destinationManifest =
-        manifestComponent.value(QStringLiteral("destination")).toString();
+    const QString destinationManifest = manifest->destination;
     if (!destinationManifest.isEmpty() && QFileInfo::exists(destinationManifest)
         && !QFile::remove(destinationManifest)) {
         if (error)

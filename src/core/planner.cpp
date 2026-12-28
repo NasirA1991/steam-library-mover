@@ -2,6 +2,7 @@
 #include "planner.h"
 
 #include "appmanifest.h"
+#include "fileops.h"
 #include "filetree.h"
 #include "library.h"
 #include "mountinfo.h"
@@ -11,7 +12,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QDir>
 #include <algorithm>
 
 #include <cmath>
@@ -777,11 +777,10 @@ bool MovePlanner::revalidate(const MovePlan &plan, const MountTable &mounts, QSt
         return fail(QStringLiteral("The source app manifest changed"));
 
     const QString rootVdf = plan.libraryFoldersPath;
-    QFile file(rootVdf);
-    if (!file.open(QIODevice::ReadOnly))
+    const auto raw = fsutil::readFile(rootVdf, 16 * 1024 * 1024);
+    if (!raw)
         return fail(QStringLiteral("Cannot reopen libraryfolders.vdf"));
-    const QByteArray raw = file.readAll();
-    if (QCryptographicHash::hash(raw, QCryptographicHash::Sha256) != plan.snapshot.vdfHash)
+    if (QCryptographicHash::hash(*raw, QCryptographicHash::Sha256) != plan.snapshot.vdfHash)
         return fail(QStringLiteral("libraryfolders.vdf changed while planning"));
 
     const QStringList prefixes = [&]() {

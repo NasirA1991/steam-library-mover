@@ -347,18 +347,35 @@ QString uniqueSuffix()
 
 std::optional<QByteArray> readFile(const QString &path, qint64 maxSize, QString *error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
+    // An interrupted move may leave metadata paths pointing at special
+    // files. Open nonblocking and inspect the actual descriptor before reading.
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         if (error)
-            *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
+            *error = QStringLiteral("Cannot read %1: %2").arg(path, errnoString());
         return std::nullopt;
     }
-    if (file.size() > maxSize) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxSize) {
+        ::close(fd);
         if (error)
-            *error = QStringLiteral("%1 is too large").arg(path);
+            *error = QStringLiteral("%1 is too large or is not a regular file").arg(path);
         return std::nullopt;
     }
-    return file.readAll();
+    QFile file;
+    if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        if (error)
+            *error = QStringLiteral("Cannot open %1: %2").arg(path, file.errorString());
+        return std::nullopt;
+    }
+    const QByteArray data = file.read(st.st_size);
+    if (data.size() != st.st_size || !file.read(1).isEmpty() || file.error() != QFile::NoError) {
+        if (error)
+            *error = QStringLiteral("Incomplete read or file changed while reading %1").arg(path);
+        return std::nullopt;
+    }
+    return data;
 }
 
 } // namespace slm::fsutil

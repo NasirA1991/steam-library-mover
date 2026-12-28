@@ -83,12 +83,30 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
     }
 
     bool ok = true;
-    while (dirent *entry = ::readdir(dir)) {
+    for (;;) {
+        errno = 0;
+        const dirent *entry = ::readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                if (error)
+                    *error = QStringLiteral("Cannot enumerate %1: %2").arg(absolutePath, errnoString());
+                ok = false;
+            }
+            break;
+        }
         const QByteArray rawName(entry->d_name);
         if (rawName == "." || rawName == "..")
             continue;
 
         const QString name = QFile::decodeName(rawName);
+        // Linux permits arbitrary bytes. Never silently copy a different name.
+        if (QFile::encodeName(name) != rawName) {
+            if (error)
+                *error = QStringLiteral("Unrepresentable filename in %1 (bytes: %2)")
+                             .arg(absolutePath, QString::fromLatin1(rawName.toHex()));
+            ok = false;
+            break;
+        }
         const QString childAbsolute = absolutePath + QLatin1Char('/') + name;
         const QString childRelative =
             relativePath.isEmpty() ? name : relativePath + QLatin1Char('/') + name;
@@ -121,6 +139,12 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
                 break;
             }
             fileEntry.symlinkTarget = QString::fromUtf8(*target);
+            if (fileEntry.symlinkTarget.toUtf8() != *target) {
+                if (error)
+                    *error = QStringLiteral("Unrepresentable symlink target at %1").arg(childAbsolute);
+                ok = false;
+                break;
+            }
             fileEntry.size = 0;
             tree.symlinkCount++;
             tree.entries.append(fileEntry);
@@ -144,11 +168,14 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             tree.fileCount++;
             tree.logicalBytes += fileEntry.size;
 
-            const QString inodeKey = QStringLiteral("%1:%2").arg(fileEntry.device).arg(fileEntry.inode);
-            if (fileEntry.linkCount <= 1 || !seenInodes.contains(inodeKey)) {
+            if (fileEntry.linkCount <= 1) {
                 tree.uniqueBytes += fileEntry.size;
-                if (fileEntry.linkCount > 1)
-                    seenInodes.insert(inodeKey);
+            } else {
+                const QString key = QStringLiteral("%1:%2").arg(fileEntry.device).arg(fileEntry.inode);
+                if (!seenInodes.contains(key)) {
+                    seenInodes.insert(key);
+                    tree.uniqueBytes += fileEntry.size;
+                }
             }
             tree.entries.append(fileEntry);
             continue;

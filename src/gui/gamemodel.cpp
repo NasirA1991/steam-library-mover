@@ -65,6 +65,7 @@ void GameTableModel::setScan(const slm::SteamScan &scan)
     m_scan = scan;
     m_hasScan = true;
     m_checked.clear();
+    m_libraryFilter.clear();
     m_iconCache.clear();
     m_artworkIcons.clear();
     applyFilters();
@@ -158,20 +159,41 @@ void GameTableModel::setCheckedAppIds(const QSet<quint32> &appIds)
     if (m_checked == appIds)
         return;
     m_checked = appIds;
+    emit headerDataChanged(Qt::Horizontal, CheckColumn, CheckColumn);
     if (!m_visible.isEmpty()) {
-        emit dataChanged(index(0, CheckColumn), index(m_visible.size() - 1, CheckColumn),
-                         {Qt::CheckStateRole});
+        emit dataChanged(index(0, CheckColumn), index(m_visible.size() - 1, ColumnCount - 1),
+                         {Qt::CheckStateRole, Qt::BackgroundRole});
     }
 }
 
 QVector<quint32> GameTableModel::checkedAppIds() const
 {
     QVector<quint32> result;
+    // Keep the visible sort order, then append hidden games in scan order.
+    QSet<quint32> remaining = m_checked;
     for (const slm::Game &game : m_visible) {
-        if (m_checked.contains(game.appId))
+        if (remaining.isEmpty())
+            break;
+        if (remaining.remove(game.appId))
             result.append(game.appId);
     }
+    if (!remaining.isEmpty()) {
+        for (const slm::Game &game : m_scan.games) {
+            if (remaining.remove(game.appId))
+                result.append(game.appId);
+        }
+    }
     return result;
+}
+
+int GameTableModel::hiddenCheckedCount() const
+{
+    int count = m_checked.size();
+    for (const auto &game : m_visible) {
+        if (m_checked.contains(game.appId))
+            --count;
+    }
+    return qMax(0, count);
 }
 
 void GameTableModel::applyFilters()
@@ -179,6 +201,8 @@ void GameTableModel::applyFilters()
     beginResetModel();
     m_visible.clear();
     const QString needle = m_searchText.trimmed();
+    const QString library = slm::canonicalOrAbsolute(m_libraryFilter);
+    QHash<QString, bool> libraryMatches;
     for (const slm::Game &game : m_scan.games) {
         if (!m_showTools
             && (game.category == slm::GameCategory::Tool
@@ -186,9 +210,12 @@ void GameTableModel::applyFilters()
                 || game.category == slm::GameCategory::Broken)) {
             continue;
         }
-        if (!m_libraryFilter.isEmpty()) {
-            const QString canonical = slm::canonicalOrAbsolute(game.libraryPath);
-            if (canonical != slm::canonicalOrAbsolute(m_libraryFilter))
+        if (!library.isEmpty() && game.libraryPath != library) {
+            // Resolve each distinct library only once per filter change.
+            auto it = libraryMatches.constFind(game.libraryPath);
+            if (it == libraryMatches.constEnd())
+                it = libraryMatches.insert(game.libraryPath, slm::canonicalOrAbsolute(game.libraryPath) == library);
+            if (!it.value())
                 continue;
         }
         if (!needle.isEmpty()) {
@@ -264,6 +291,7 @@ void GameTableModel::applyFilters()
         std::sort(m_visible.begin(), m_visible.end(),
                   [&](const slm::Game &a, const slm::Game &b) { return less(b, a); });
     endResetModel();
+    emit headerDataChanged(Qt::Horizontal, CheckColumn, CheckColumn);
 }
 
 int GameTableModel::rowCount(const QModelIndex &parent) const
@@ -352,6 +380,11 @@ QVariant GameTableModel::data(const QModelIndex &index, int role) const
         return {};
     const slm::Game &game = m_visible.at(index.row());
 
+    if (role == Qt::BackgroundRole && m_checked.contains(game.appId)) {
+        QColor tint = QApplication::palette().color(QPalette::Highlight);
+        tint.setAlpha(42);
+        return QBrush(tint);
+    }
     if (role == AppIdRole)
         return static_cast<qulonglong>(game.appId);
     if (role == GameIndexRole)
@@ -416,6 +449,11 @@ QVariant GameTableModel::data(const QModelIndex &index, int role) const
 
     if (role == Qt::TextAlignmentRole && index.column() == SizeColumn)
         return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
+    if (role == Qt::FontRole && index.column() == NameColumn && game.category == slm::GameCategory::Game) {
+        QFont font;
+        font.setWeight(QFont::DemiBold);
+        return font;
+    }
     if (role == Qt::FontRole && game.category != slm::GameCategory::Game) {
         QFont font;
         font.setItalic(true);
@@ -428,13 +466,19 @@ QVariant GameTableModel::headerData(int section, Qt::Orientation orientation, in
 {
     if (orientation != Qt::Horizontal)
         return {};
+    if (role == Qt::ToolTipRole && section == CheckColumn)
+        return QStringLiteral("Check or uncheck all visible games");
     if (role == Qt::ToolTipRole && section == SizeColumn)
         return QStringLiteral("Game payload only; Proton prefix and shadercache are shown in details.");
     if (role != Qt::DisplayRole)
         return {};
     switch (section) {
-    case CheckColumn:
-        return QString();
+    case CheckColumn: {
+        const auto checked = m_checked.size() - hiddenCheckedCount();
+        if (checked == 0)
+            return QStringLiteral("☐");
+        return checked == m_visible.size() ? QStringLiteral("☑") : QStringLiteral("⊟");
+    }
     case NameColumn:
         return QStringLiteral("Game");
     case SizeColumn:
@@ -472,7 +516,9 @@ bool GameTableModel::setData(const QModelIndex &index, const QVariant &value, in
         m_checked.insert(appId);
     else
         m_checked.remove(appId);
-    emit dataChanged(index, index, {Qt::CheckStateRole});
+    emit dataChanged(index, index.siblingAtColumn(ColumnCount - 1),
+                     {Qt::CheckStateRole, Qt::BackgroundRole});
+    emit headerDataChanged(Qt::Horizontal, CheckColumn, CheckColumn);
     emit checkStateChanged();
     return true;
 }

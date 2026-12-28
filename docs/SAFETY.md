@@ -42,11 +42,15 @@ source manifest is removed only after the destination manifest is written and th
 is updated. Until that point the source installation remains valid.
 
 The executor also compares the bytes actually copied (or verified during a resume) with the planned
-component size. If the source changed after planning, the move fails before the destination manifest
-or library database is written.
+component size. A size mismatch stops the move before the destination manifest or library database
+is written. Regular files are checked for identity and size before copying and for size and change
+time after copying. These checks cannot prevent all concurrent edits. Keep the libraries idle
+throughout the move.
 
-If the source manifest cannot be removed, the tool restores the original `libraryfolders.vdf` and
-removes the destination manifest, leaving the source authoritative.
+Before removing the source manifest, the mover reads both manifests and the updated database
+back from disk. Unexpected content stops cleanup. If source manifest removal fails, the mover
+tries to restore the original `libraryfolders.vdf` before removing the destination manifest.
+If restoration fails, both copies remain for recovery.
 
 If cleanup fails after the source manifest is removed, the game is already registered and complete
 at the destination. The operation is marked `done-with-warnings`; remaining source files can be
@@ -78,14 +82,19 @@ environment data. After a move finishes, operations in a final state (`done`,
 `done-with-warnings`, `rolled-back`) are pruned to the 20 most recent. Unfinished, failed and
 cancelled operations are kept until Recovery resumes, rolls back or forgets them.
 
-Rollback validates the journal operation id, destination paths and backup path, restores the VDF
-backup first, and only then removes destination components and the destination manifest. It does
-**not** delete source data. Destination components must lie inside the destination library — the only
-exception is a Proton prefix under the destination library's resolved `compatdata` target — and a
-component whose destination is also its source is refused. If restoring the VDF fails, no destination
-data is removed. Rollback is refused once the source manifest has been removed (the existence of the
-source manifest is the guard, so a crash between the VDF commit and the manifest removal can still be
-rolled back), as root, or while Steam/game processes are running.
+Recovery checks that each component belongs to the recorded game and library. A Proton prefix
+may use the library's resolved `compatdata` target. Shared prefixes are skipped. If verification
+fails, the mover rechecks the source size before discarding a partial destination for repair.
+
+Rollback requires the original source manifest and checks any destination manifest against its
+backup. Before removing a destination component, it checks that the source still has the planned
+byte count. The library database must match the backup or the exact result of applying this
+move to the backup. In the latter case, rollback restores the backup before removing any files.
+Unrelated database changes stop rollback. Preserve both copies and the journal for manual review
+if recovery reports a conflict.
+
+Rollback remains available after the database update until the source manifest is removed,
+subject to these checks. It refuses to run as root or while Steam or a relevant game is running.
 
 ## Keep-source backup mode
 
@@ -162,7 +171,9 @@ batch requirement (including the safety margin) before queueing.
 - If the destination already has a shader cache for the game, the existing cache is kept
   and the source cache is not copied; the source cache is left in the old library and can
   be removed manually. Steam regenerates shader caches safely.
-- xattrs, ACLs and file capabilities are not preserved. Sparse holes are copied by data extent when supported; unsupported filesystems fall back to a normal copy. Symlinks, modes and mtimes are preserved best-effort.
+- xattrs, ACLs and file capabilities are not preserved. Sparse holes are copied by data extent when supported; unsupported filesystems fall back to a normal copy. Symlinks, ordinary permissions and mtimes are preserved best-effort. The mover strips setuid,
+  setgid and sticky bits. Scans reject filenames and symlink targets that cannot round-trip through
+  the app's text encoding.
 - Flatpak builds cannot detect host Steam/Wine processes without a host-spawn permission; do not
   ship a Flatpak build without validating that path.
 - A network filesystem destination is refused; only local block-backed filesystems are

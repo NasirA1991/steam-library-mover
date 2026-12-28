@@ -60,7 +60,7 @@ QPalette makeDarkPalette()
     const QColor base(QStringLiteral("#23262b"));
     const QColor button(QStringLiteral("#2b2f35"));
     const QColor mid(QStringLiteral("#454b54"));
-    const QColor highlight(QStringLiteral("#3b82f6"));
+    const QColor highlight(QStringLiteral("#35546e"));
     p.setColor(QPalette::Window, window);
     p.setColor(QPalette::WindowText, text);
     p.setColor(QPalette::Base, base);

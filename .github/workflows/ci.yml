@@ -164,10 +164,10 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/get-sh-release"
           pkg_root="$RUNNER_TEMP/get-sh-package"
-          pkg_name="steam-library-mover-0.2.1"
+          pkg_name="steam-library-mover-0.3.0"
           pkg="$pkg_root/$pkg_name"
-          asset="steam-library-mover-0.2.1.tar.gz"
-          release_dir="$root/releases/download/v0.2.1"
+          asset="steam-library-mover-0.3.0.tar.gz"
+          release_dir="$root/releases/download/v0.3.0"
           latest_dir="$root/releases/latest/download"
           mkdir -p "$pkg" "$release_dir" "$latest_dir"
 
@@ -189,7 +189,7 @@ jobs:
           cp "$release_dir/$asset" "$latest_dir/$asset"
           cp "$release_dir/SHA256SUMS" "$latest_dir/SHA256SUMS"
 
-          bad_dir="$root/bad/releases/download/v0.2.1"
+          bad_dir="$root/bad/releases/download/v0.3.0"
           mkdir -p "$bad_dir"
           cp "$release_dir/$asset" "$bad_dir/$asset"
           printf '%064d  %s\n' 0 "$asset" > "$bad_dir/SHA256SUMS"
@@ -208,7 +208,7 @@ jobs:
           home="$RUNNER_TEMP/get-sh-home"
           mkdir -p "$home"
           GET_SH_BASE_URL="http://127.0.0.1:8765/releases" \
-            HOME="$home" ./get.sh --method source --version v0.2.1 --user --yes
+            HOME="$home" ./get.sh --method source --version v0.3.0 --user --yes
           test -f "$home/.local/share/get-sh-test-installed"
           grep -Fxq 'method=source' "$home/.local/state/steam-library-mover/get-sh.state"
 
@@ -220,7 +220,7 @@ jobs:
           bad_home="$RUNNER_TEMP/get-sh-bad-home"
           mkdir -p "$bad_home"
           if GET_SH_BASE_URL="http://127.0.0.1:8765/bad/releases" \
-            HOME="$bad_home" ./get.sh --method source --version v0.2.1 --user --yes \
+            HOME="$bad_home" ./get.sh --method source --version v0.3.0 --user --yes \
             > "$RUNNER_TEMP/get-sh-bad.log" 2>&1; then
             echo "get.sh accepted a tarball with a bad checksum" >&2
             exit 1
@@ -287,10 +287,10 @@ jobs:
 
           root=/tmp/get-sh-release
           pkg_root=/tmp/get-sh-package
-          pkg_name=steam-library-mover-0.2.1
+          pkg_name=steam-library-mover-0.3.0
           pkg="$pkg_root/$pkg_name"
           asset="$pkg_name.tar.gz"
-          release_dir="$root/releases/download/v0.2.1"
+          release_dir="$root/releases/download/v0.3.0"
           latest_dir="$root/releases/latest/download"
           mkdir -p "$pkg" "$release_dir" "$latest_dir"
 
@@ -312,7 +312,7 @@ jobs:
           cp "$release_dir/$asset" "$latest_dir/$asset"
           cp "$release_dir/SHA256SUMS" "$latest_dir/SHA256SUMS"
 
-          bad_dir="$root/bad/releases/download/v0.2.1"
+          bad_dir="$root/bad/releases/download/v0.3.0"
           mkdir -p "$bad_dir"
           cp "$release_dir/$asset" "$bad_dir/$asset"
           printf '%064d  %s\n' 0 "$asset" > "$bad_dir/SHA256SUMS"
@@ -331,7 +331,7 @@ jobs:
           home=/tmp/get-sh-home
           mkdir -p "$home"
           chown -R tester:tester "$home"
-          su - tester -c "cd '$GITHUB_WORKSPACE' && GET_SH_BASE_URL='http://127.0.0.1:8765/releases' HOME='$home' ./get.sh --method source --version v0.2.1 --user --yes"
+          su - tester -c "cd '$GITHUB_WORKSPACE' && GET_SH_BASE_URL='http://127.0.0.1:8765/releases' HOME='$home' ./get.sh --method source --version v0.3.0 --user --yes"
           test -f "$home/.local/share/get-sh-test-installed"
           grep -Fxq 'method=source' "$home/.local/state/steam-library-mover/get-sh.state"
 
@@ -342,7 +342,7 @@ jobs:
           bad_home=/tmp/get-sh-bad-home
           mkdir -p "$bad_home"
           chown -R tester:tester "$bad_home"
-          if su - tester -c "cd '$GITHUB_WORKSPACE' && GET_SH_BASE_URL='http://127.0.0.1:8765/bad/releases' HOME='$bad_home' ./get.sh --method source --version v0.2.1 --user --yes" > /tmp/get-sh-bad.log 2>&1; then
+          if su - tester -c "cd '$GITHUB_WORKSPACE' && GET_SH_BASE_URL='http://127.0.0.1:8765/bad/releases' HOME='$bad_home' ./get.sh --method source --version v0.3.0 --user --yes" > /tmp/get-sh-bad.log 2>&1; then
             echo "get.sh accepted a tarball with a bad checksum" >&2
             exit 1
           fi

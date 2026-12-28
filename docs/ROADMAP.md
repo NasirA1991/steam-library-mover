@@ -4,13 +4,15 @@ Steam Library Mover is a public alpha project. The roadmap is a record of priori
 not a dated delivery schedule. Safety, data preservation and recoverability come before new
 convenience features.
 
-Current public release: **v0.2.1**. Shipped behavior is documented in the
+The **v0.3.0** development build is documented in the
 [release notes](RELEASE_NOTES.md) and [changelog](../CHANGELOG.md); this page describes what is
 being considered next and what the project deliberately does not do.
 
 ## Current baseline
 
-The following are implemented and supported in the current release:
+The current build includes the following features.
+
+- Compact list and artwork grid with shared checkboxes, hidden selection counts and a destination capacity estimate.
 
 - Review-before-move planning with blockers, storage projections and NTFS/exFAT/FAT32 checks.
 - Journaled copy → verify → sync → manifest/VDF commit → source cleanup.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "appmanifest.h"
 
+#include "fileops.h"
 #include "vdf.h"
 
 #include <QFile>
@@ -59,13 +60,10 @@ ManifestLoadResult loadAppManifest(const QString &path)
         return result;
     }
 
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        result.error = QStringLiteral("Cannot read manifest %1: %2").arg(path, file.errorString());
+    const auto contents = fsutil::readFile(path, kMaxManifestSize, &result.error);
+    if (!contents)
         return result;
-    }
-    const QByteArray data = file.readAll();
-    file.close();
+    const QByteArray &data = *contents;
 
     QString parseError;
     int offset = 0;

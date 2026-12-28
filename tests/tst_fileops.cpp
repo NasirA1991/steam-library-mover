@@ -15,11 +15,27 @@ class FileOpsTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void boundedMetadataReads();
     void removeTreeRemovesNestedTree();
     void removeTreeDoesNotFollowSymlinks();
     void removeTreeRemovesRootSymlinkOnly();
     void removeTreeRemovesRegularFile();
 };
+
+void FileOpsTest::boundedMetadataReads()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath(QStringLiteral("metadata"));
+    QString error;
+    QVERIFY(fsutil::writeFileAtomic(path, "abc", 0600, &error));
+    QCOMPARE(fsutil::readFile(path, 3).value_or(QByteArray()), QByteArray("abc"));
+    QVERIFY(!fsutil::readFile(path, 2));
+    QVERIFY(!fsutil::readFile(temp.path(), 1024));
+    QVERIFY(QFile::remove(path));
+    QCOMPARE(::mkfifo(QFile::encodeName(path).constData(), 0600), 0);
+    QVERIFY(!fsutil::readFile(path, 1024));
+}
 
 void FileOpsTest::removeTreeRemovesNestedTree()
 {

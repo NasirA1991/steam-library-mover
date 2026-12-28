@@ -89,22 +89,12 @@ bool writeObject(const QString &path, const QJsonObject &object, QString *error)
 
 QJsonObject readObject(const QString &path, QString *error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        if (error)
-            *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
-        return {};
-    }
     constexpr qint64 kMaxJournalBytes = 4 * 1024 * 1024;
-    if (file.size() > kMaxJournalBytes) {
-        if (error)
-            *error = QStringLiteral("Invalid journal %1: file is larger than %2 bytes")
-                         .arg(path)
-                         .arg(kMaxJournalBytes);
+    const auto data = fsutil::readFile(path, kMaxJournalBytes, error);
+    if (!data)
         return {};
-    }
     QJsonParseError parseError {};
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    const QJsonDocument document = QJsonDocument::fromJson(*data, &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         if (error)
             *error = QStringLiteral("Invalid journal %1: %2").arg(path, parseError.errorString());

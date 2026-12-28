@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 — 2026-12-28
+
+- Switch between the compact list and artwork grid. The window remembers the last view.
+- Search and library filters keep checked games in the transfer. The summary shows how many
+  are hidden. The list header toggles visible games and Clear removes every check.
+- The transfer bar previews available capacity after the move. Libraries with identical names
+  get distinct labels in the app.
+
+- Resume and rollback check the game, component paths and original manifests. Recovery preserves
+  destination copies if the source size has changed. Rollback leaves unrelated Steam database
+  edits intact.
+- The mover checks journal writes at commit boundaries, reads Steam metadata back before removing
+  the source manifest and checks for running games before each source cleanup.
+- Copying detects changes to open source files, drops special permission bits and rejects names
+  and symlink targets that cannot be copied losslessly. Long link names now work.
+- Quick transfers skip unused payload hashes. Scans avoid formatting inode keys for ordinary
+  files. Recovery collects stray temporary files during verification, preserving matching game files.
+- Turning off artwork cancels pending downloads. Game search supports Ctrl+F and Esc, and the
+  filter controls have accessible names.
+
 ## 0.2.1 — 2026-12-26
 
 - Restoring a saved non-default sort mode no longer crashes the window during startup; the sort

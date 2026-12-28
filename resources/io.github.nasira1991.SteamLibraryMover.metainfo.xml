@@ -59,6 +59,11 @@
   </keywords>
 
   <releases>
+    <release version="0.3.0" date="2026-12-28">
+      <description>
+        <p>Choose a compact list or artwork grid, keep selections across filters and preview destination capacity. Recovery checks for changed game files and independent Steam database edits.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-26">
       <description>
         <p>Hardens the move transaction and recovery paths after an independent review: planned-size validation before commit, rollback after a crash in the VDF commit window, stricter journal destination validation, refusal of volatile destinations, and a startup crash fix for saved sort preferences.</p>
