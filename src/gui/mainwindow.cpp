@@ -1076,10 +1076,6 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
     const quint32 clickedAppId = clicked.data(GameTableModel::AppIdRole).toUInt(&ok);
     if (!ok || clickedAppId == 0)
         return;
-    if (!m_table->selectionModel()->isRowSelected(clicked.row(), QModelIndex())) {
-        m_table->clearSelection();
-        m_table->selectRow(clicked.row());
-    }
     const slm::Game *game = m_scan.findGame(clickedAppId);
     if (!game)
         return;
@@ -1088,7 +1084,10 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
         return;
 
     QMenu menu(this);
-    const QVector<quint32> selected = checkedAppIds();
+    // Opening a folder or inspecting a game must not edit the transfer batch.
+    auto selected = checkedAppIds();
+    if (!selected.contains(clickedAppId))
+        selected.append(clickedAppId);
     const QString moveLabel = selected.size() > 1
         ? QStringLiteral("Move %1 selected games to").arg(selected.size())
         : QStringLiteral("Move to");
@@ -1102,9 +1101,10 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
             continue;
         anyDestination = true;
         QAction *action = moveMenu->addAction(m_destination->itemText(i));
-        const QString destination = path;
-        connect(action, &QAction::triggered, this, [this, destination, i]() {
-            m_destination->setCurrentIndex(i);
+        connect(action, &QAction::triggered, this, [this, selected, path]() {
+            m_model->setCheckedAppIds(QSet<quint32>(selected.begin(), selected.end()));
+            onSelectionChanged();
+            m_destination->setCurrentIndex(m_destination->findData(path));
             reviewMove();
         });
     }

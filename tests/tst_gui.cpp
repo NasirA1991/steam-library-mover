@@ -292,6 +292,7 @@ void GuiTest::gridActions()
     QContextMenuEvent context(QContextMenuEvent::Mouse, point, grid->viewport()->mapToGlobal(point));
     QApplication::sendEvent(grid->viewport(), &context);
     QVERIFY(hasOpenFolder);
+    QCOMPARE(tile.siblingAtColumn(0).data(Qt::CheckStateRole).toInt(), int(Qt::Unchecked));
     QSignalSpy review(grid, &GameGrid::reviewRequested);
     const auto closePrompt = [] {
         if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
