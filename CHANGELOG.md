@@ -2,32 +2,37 @@
 
 ## 0.3.0 — 2026-12-29
 
-- The mover checks for source changes after verification and preserves changed files during cleanup.
-- Recovery tracks destination components created by each transfer, checks shared Proton paths
-  and calculates space for outstanding copies. Planning rejects redirected game directories.
-- Opening the grid menu leaves the transfer selection unchanged.
-- Switch between the compact list and artwork grid. The window remembers the last view.
-- Search and library filters keep checked games in the transfer. The summary shows how many
-  are hidden. The list header toggles visible games and Clear removes every check.
-- The transfer bar estimates free space during the payload copy and shows any shortfall.
-  Libraries with identical names get distinct labels. Theme changes refresh both sets of icons.
-- Grid supports review with Enter or double-click, the game menu and dragging to a library.
-  **All visible** toggles the filtered games from either view.
-- Recovery handles a new destination without a Proton directory, including interrupted 0.2.1
-  transfers. Rollback checks run in the background and can be cancelled before cleanup.
-- If the cleanup phase cannot be recorded, the mover keeps the source files. A failed final
-  journal write now raises a warning after the transfer.
-- Resume and rollback check the game, component paths and original manifests. Recovery preserves
-  destination copies if the source size has changed. Rollback leaves unrelated Steam database
-  edits intact.
-- The mover checks journal writes at commit boundaries, reads Steam metadata back before removing
-  the source manifest and checks for running games before each source cleanup.
-- Copying detects changes to open source files, drops special permission bits and rejects names
-  and symlink targets that cannot be copied losslessly. Long link names now work.
-- Quick transfers skip unused payload hashes. Scans avoid formatting inode keys for ordinary
-  files. Recovery collects stray temporary files during verification, preserving matching game files.
-- Turning off artwork cancels pending downloads. Press Ctrl+F to search and Esc in the search
-  box to clear it. Filter controls have accessible names.
+### Pick games in a grid or a list
+
+Browse cover art in **Grid** or sort games in **List**. Switch views without losing
+your selection. The app remembers your preferred view.
+
+![Grid view with three games selected for a move](docs/screenshots/game-grid.png)
+
+- **Find games faster.** Press **Ctrl+F** to search and **Esc** in the search box to clear it.
+- **Build a batch across libraries.** **All visible** toggles just the games you can see.
+  A counter shows how many checked games are hidden by filters. **Clear** unchecks everything.
+- **Review from the grid.** Double-click a game or press **Enter** to include it and review
+  the batch. You can also drag it to a library or right-click without changing your selection.
+- **Control artwork downloads.** Turning off artwork now stops pending downloads too.
+
+### Check space before you move
+
+The transfer bar shows how much space will be left **while both copies are on disk**.
+It flags any shortfall, even for moves on the same drive. Review includes extras like Proton
+prefixes. Libraries with the same name now have distinct labels.
+
+### Protect changed files and recover interrupted moves
+
+- The mover checks for changes during copying and again before deleting originals.
+  If a save changes after verification, check the files left at the source for the newer copy.
+- Recovery checks the remaining space on each drive and can resume a first move into a library
+  without a Proton folder, including eligible transfers from 0.2.1.
+- You can cancel rollback checks before cleanup starts. Recovery checks shared Proton paths
+  and leaves unrelated Steam library changes intact.
+- The mover warns you if it can’t record completion. If it can’t record the start of cleanup,
+  it keeps the original files. See [Safety and recovery](docs/SAFETY.md).
+- **Quick** skips unnecessary hashing. **Full** remains the default and checks file contents.
 
 ## 0.2.1 — 2026-12-26
 

@@ -1,81 +1,47 @@
 # Steam Library Mover v0.3.0 — alpha
 
-**This alpha moves real game files and removes the originals after a successful move.**
-Keep an independent backup of irreplaceable saves and game data. Close Steam and all games
-before moving files.
+Pick games by cover art, switch to a sortable list and see how much space you’ll have
+while the games are being copied. Both views share your selection.
 
-## Library and transfer controls
+![Grid view showing three games moving from Games SSD to Storage HDD](https://raw.githubusercontent.com/NasirA1991/steam-library-mover/8897aad1933751e8f6e2e8ab3b4c2c496863be7f/docs/screenshots/game-grid.png)
 
-- Use **List** for sortable columns or **Grid** for artwork. Both views use the same selection.
-  The window remembers your view. Press **Ctrl+F** to search and **Esc** in the search box to clear it.
-- Filters keep checked games in the batch. The count above the list identifies hidden selections.
-  **All visible** toggles the filtered games in both views. **Clear** removes all checks across libraries.
-- Right-click a grid tile for game actions or drag it to a library. Double-click or press
-  **Enter** to include the game and review the transfer. **Space** toggles its check.
-- The bar estimates free space while copying the reported game payload. Even on the same drive,
-  both copies must fit until cleanup. Review checks the selected extra components before starting.
-- The toolbar shows Steam status. Find **Show tools** in **View**, and Library Health,
-  NTFS Doctor, Recovery and Settings in **Tools**.
+*In this demo, three games need 33.1 GiB. The destination starts with 651 GiB free
+and will have about 618 GiB free during the copy. Review includes extras like Proton prefixes.*
 
-## Transfers and recovery
+[See the list in light and dark themes](https://github.com/NasirA1991/steam-library-mover/blob/main/docs/GUIDE.md#choosing-games)
 
-Quick mode skips unnecessary hashing. Full verification remains the default. The mover checks
-for source changes during copying and reads back the Steam metadata before removing the
-source manifest. Recovery checks both component paths against the game manifest. If the source
-has shrunk, or Steam has made independent changes to the library database, preserve both copies
-and review the [recovery guidance](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/docs/SAFETY.md#backups-and-journal).
+## Try it out
 
-A new library can receive its first Proton prefix even if a transfer was interrupted before
-the mover created `steamapps/compatdata`. Recovery also accepts this state in 0.2.1 journals.
-The dialog explains why resume is unavailable. Rollback scans run in the background. You can
-cancel those checks before rollback starts changing files.
+- **Find a game.** Press **Ctrl+F** to search. Press **Esc** in the search box to clear it.
+- **Select across libraries.** Use **All visible** to toggle the current results. Hidden games
+  stay checked and a counter tells you how many. **Clear** unchecks everything.
+- **Review a move.** Double-click a grid tile or press **Enter** to add the game and review
+  your selection. You can also drag a game to a library.
 
-Recovery checks that destination components belong to this operation and that shared Proton
-prefixes still resolve to the recorded path. Older journals need a complete matching copy for
-any component already present. Resume checks space for outstanding writes on each drive.
-Planning rejects symlinked game directory parents such as `steamapps/common` before copying.
+## Safer transfers and recovery
 
-If a save changes after verification, the mover checks the source again before commit and during
-cleanup. Inspect any preserved source files for newer saves before removing them.
+The mover checks for changes before removing originals. If a save changes after verification,
+look for the newer copy in the source library. Recovery now checks space on each drive and
+handles interrupted moves into libraries that don’t have a Proton folder yet.
 
-If the mover cannot record the cleanup phase after committing the destination, it keeps the
-source payload. If it cannot save completion, Recovery may still list the operation. Check the
-log and both libraries before cleaning up any leftover files.
+> **Before moving games**, back up your saves and close Steam and all games. This alpha
+> removes the originals by default after verifying the copy and updating Steam.
 
-## Safety notes
+<details>
+<summary>Verification, interrupted moves and known limits</summary>
 
-- A filename or symlink target that cannot round-trip through UTF-8 blocks the affected move.
-  Back up the game, check the reported directory and repair the affected names or links before
-  rescanning. Avoid bulk renaming because mods and saves may refer to those paths.
-- Full SHA-256 verification remains the default. Quick verification checks paths and sizes only and
-  cannot detect same-size corruption.
-- Planned-size validation compares total component bytes. It catches a source that grows or shrinks
-  between planning and copying/resume, but it is not a per-file content signature captured at plan
-  time; full verification still checks the copied content against the source at copy time.
-- The source remains authoritative until the destination verifies and the Steam manifest is
-  committed. Cancelling before that point keeps the source intact.
-- Rollback is available while the source manifest still exists; a crash after the source manifest
-  has been removed is past the automatic rollback window.
-- This is an alpha release: keep an independent backup of saves and irreplaceable data.
+- **Full** verification checks file contents by default. **Quick** checks paths and sizes only.
+- Resume is available before the new Steam manifest is committed. Rollback requires the original
+  manifest and successful checks. Incomplete copies from 0.2.1 may need manual recovery.
+  If recovery stops, keep both copies and the operation log. [Recovery guide](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/docs/SAFETY.md#backups-and-journal)
+- The mover blocks redirected game folders such as a symlinked `steamapps/common`, and names
+  or link targets it can’t copy faithfully. Extended attributes, ACLs and file capabilities
+  aren’t preserved. [NTFS and Proton guidance](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/docs/NTFS.md)
 
-## Installation
+</details>
 
-Build from source using the [README](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/README.md#build-from-source). Published releases provide these assets.
+## Install on Linux
 
-- `Steam_Library_Mover-x86_64.AppImage` — portable artifact.
-- `steam-library-mover-*.pkg.tar.zst` — Arch Linux / CachyOS package.
-- `steam-library-mover-*.tar.gz` — source archive.
+[Download the x86_64 AppImage](https://github.com/NasirA1991/steam-library-mover/releases/download/v0.3.0/Steam_Library_Mover-x86_64.AppImage) · [Arch package](https://github.com/NasirA1991/steam-library-mover/releases/download/v0.3.0/steam-library-mover-0.3.0-1-x86_64.pkg.tar.zst) · [AUR and source instructions](https://github.com/NasirA1991/steam-library-mover/blob/main/docs/INSTALL.md)
 
-The AUR packages are `steam-library-mover` (source) and `steam-library-mover-bin` (prebuilt). A
-Flatpak build is **not** part of this release because host Steam/Proton process detection inside the
-sandbox has not been validated.
-
-## Known limitations
-
-- Resume is supported before the manifest commit, not as an undo of a completed move. A crash after
-  the source manifest is removed but before payload cleanup is a terminal failure state; keep the
-  journal/log and clean up manually.
-- Same-size content changes to the source between planning and copying are not detected by the
-  planned-size check.
-- xattrs, ACLs and file capabilities are not preserved.
-- Flatpak as an application format remains experimental and is not published.
+The app works with native and Flatpak Steam. The mover itself has no Flatpak release.
