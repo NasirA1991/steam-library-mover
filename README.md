@@ -39,7 +39,7 @@ It reviews the move first, refuses unsafe destinations, journals every operation
 source intact until the destination has been verified and the Steam manifest has been updated.
 The desktop app and CLI use the same move engine.
 
-**Current public release:** v0.2.1 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
+**Current public release** v0.3.0 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
 [roadmap decisions](docs/ROADMAP.md).
 
 ## Installation
@@ -206,6 +206,12 @@ If you have multiple Steam installations, choose the correct one in the Steam in
   <img src="docs/screenshots/main-window-dark.png" alt="Steam Library Mover main window in the dark theme" width="100%">
 </p>
 
+<p align="center"><b>Grid view</b></p>
+
+<p align="center">
+  <img src="docs/screenshots/game-grid.png" alt="Artwork grid with three games checked" width="100%">
+</p>
+
 <p align="center">
   <img src="docs/screenshots/transfer-review.png" alt="Transfer review" width="46%">
   &nbsp;
@@ -218,9 +224,15 @@ before it starts; unsafe destinations are explained instead of being attempted.<
 ## How to move a game
 
 1. **Close Steam and all Proton/Wine games.**
-2. Select the games you want to move using the checkboxes.
-3. Choose the destination library in the transfer strip.
+2. Select the games you want to move using the checkboxes. Press **Ctrl+F** to search by name,
+   App ID or install folder. Press **Esc** in the search box to clear it.
+   In **Grid**, click a tile or press **Space** to toggle it. In **List**, selecting a row checks
+   it. Use its checkbox to uncheck it. **All visible** toggles the filtered games in either view.
+3. Choose the destination in the transfer bar. **Filtered games stay checked.** Look for the
+   hidden count above the list. **Clear** resets the whole selection. The bar estimates free space
+   during the payload copy. Review includes extra components such as Proton prefixes.
 4. Click **Review transfer** and check the destination space, source libraries and any warnings.
+   In Grid, double-click a tile or press **Enter** to include that game and review the batch.
 5. Click **Start transfer**.
 
 The source data is not deleted until the destination has been copied, verified and the Steam
@@ -258,8 +270,9 @@ manifest has been updated. If something fails before that point, the source rema
 
 - **Journaled operations** — interrupted copies can be resumed before the manifest commit; a failed
   verification is repaired once automatically.
-- **Safe rollback** — unfinished operations can be rolled back while the source manifest still
-  exists. See [Safety](#safety) and [Recovery](docs/CLI.md#recover).
+- **Safe rollback** — recovery checks the original source manifest, component sizes and Steam
+  database before removing destination files. See [Safety](docs/SAFETY.md#backups-and-journal)
+  and [Recovery](docs/CLI.md#recover).
 - **Single-writer protection** — a machine-wide lock prevents overlapping GUI/CLI moves; finished
   journals are pruned while recoverable ones are retained.
 - **Monitored during the copy** — if Steam, a game or a Proton/Wine process starts mid-move, the
@@ -392,6 +405,7 @@ See the [CLI reference](docs/CLI.md) for all commands, options, exit codes and J
 | Move blocked by an NTFS case collision | Use a case-sensitive Linux filesystem, or resolve the conflicting game file with a backup. The app does not modify game files automatically. |
 | Game is not listed | Click **Rescan**, check the selected Steam installation, or set a custom Steam root in Settings. |
 | Move interrupted or verification failed | Open **Recovery** and resume the operation, or run `steam-library-mover-cli recover --list`. See [Recovery](docs/CLI.md#recover). |
+| Filename or link target cannot be represented | Back up the affected game, check for invalid UTF-8 names or link targets, and repair them before retrying. See [Safety](docs/SAFETY.md). |
 | Need the operation log | Open **Recovery → View log**, or read `~/.local/state/steam-library-mover/operations/<operation-id>/log.txt`. |
 | The AUR build still looks old | Check `command -v steam-library-mover`. An old copy in `/usr/local/bin` can shadow `/usr/bin/steam-library-mover`. |
 | AppImage will not start | Make it executable and try `APPIMAGE_EXTRACT_AND_RUN=1 ./Steam_Library_Mover-x86_64.AppImage`. |

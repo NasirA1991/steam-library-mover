@@ -42,15 +42,22 @@ source manifest is removed only after the destination manifest is written and th
 is updated. Until that point the source installation remains valid.
 
 The executor also compares the bytes actually copied (or verified during a resume) with the planned
-component size. If the source changed after planning, the move fails before the destination manifest
-or library database is written.
+component size. A size mismatch stops the move before the destination manifest or library database
+is written. Regular files are checked for identity and size before copying and for size and change
+time after copying. During verification the mover records a fingerprint of the source tree,
+including paths, file identities, sizes, change times, modification times and symlink targets.
+It compares that fingerprint before commit and again after moving the source aside for cleanup.
+If the source changed, the mover preserves it and reports its location. The fingerprint is
+metadata, so it cannot catch every concurrent edit. Keep both libraries idle throughout the move.
 
-If the source manifest cannot be removed, the tool restores the original `libraryfolders.vdf` and
-removes the destination manifest, leaving the source authoritative.
+Before removing the source manifest, the mover reads both manifests and the updated database
+back from disk. Unexpected content stops cleanup. If source manifest removal fails, the mover
+tries to restore the original `libraryfolders.vdf` before removing the destination manifest.
+If restoration fails, both copies remain for recovery.
 
 If cleanup fails after the source manifest is removed, the game is already registered and complete
-at the destination. The operation is marked `done-with-warnings`; remaining source files can be
-deleted manually after checking the destination.
+at the destination. Check for newer saves or other changes in the retained source files before
+removing anything. If the original path was recreated, the warning identifies the hidden copy.
 
 ## Prefix rule
 
@@ -68,7 +75,7 @@ or overwrites Proton prefixes.
 
 Each operation writes to `~/.local/state/steam-library-mover/operations/<opId>/`:
 
-- `journal.json` — phase, components, hashes, paths, state.
+- `journal.json` — phase, components, destination identities, paths and state.
 - `log.txt` — human-readable operation log.
 - `backup/libraryfolders.vdf` — original library database.
 - `backup/appmanifest_<appid>.acf` — original manifest.
@@ -78,14 +85,32 @@ environment data. After a move finishes, operations in a final state (`done`,
 `done-with-warnings`, `rolled-back`) are pruned to the 20 most recent. Unfinished, failed and
 cancelled operations are kept until Recovery resumes, rolls back or forgets them.
 
-Rollback validates the journal operation id, destination paths and backup path, restores the VDF
-backup first, and only then removes destination components and the destination manifest. It does
-**not** delete source data. Destination components must lie inside the destination library — the only
-exception is a Proton prefix under the destination library's resolved `compatdata` target — and a
-component whose destination is also its source is refused. If restoring the VDF fails, no destination
-data is removed. Rollback is refused once the source manifest has been removed (the existence of the
-source manifest is the guard, so a crash between the VDF commit and the manifest removal can still be
-rolled back), as root, or while Steam/game processes are running.
+New journals record the device and inode of each destination component created by the operation.
+Recovery refuses a missing ownership record, a replaced component or an unexpected entry in a
+partial tree. The mover recognizes temporary names scoped to that operation. Device identities
+can change after remounting. If recovery refuses a path, keep both copies and inspect the log.
+For older journals without ownership records, existing components must match the source exactly
+under full verification. Incomplete older copies may require manual recovery.
+
+Recovery checks that each component belongs to the recorded game and library. A Proton prefix
+may use the library's resolved `compatdata` target. A new destination may lack that directory
+until its first prefix is copied. Shared prefixes must still resolve to the same recorded directory
+from both libraries. A broken symlink blocks recovery. Planning rejects redirected parents such
+as a symlinked `steamapps/common`. Before discarding a partial destination for repair, the mover
+rechecks the source size and the destination entries.
+
+Rollback requires the original source manifest and checks any destination manifest against its
+backup. Before removing a destination component, it checks that the source still has the planned
+byte count. The library database must match the backup or the exact result of applying this
+move to the backup. In the latter case, rollback restores the backup before removing any files.
+Unrelated database changes stop rollback. Preserve both copies and the journal for manual review
+if recovery reports a conflict. Open **Recovery → Open folder** to compare the journal and backup
+with the current manifest and `libraryfolders.vdf`. Restoring an old database over unrelated edits
+can remove other games' registrations. If the source manifest is gone, verify the destination
+installation and saves before manually removing any leftover source files.
+
+Rollback remains available after the database update until the source manifest is removed,
+subject to these checks. It refuses to run as root or while Steam or a relevant game is running.
 
 ## Keep-source backup mode
 
@@ -127,7 +152,9 @@ Pause is checked between copy chunks and at file boundaries; it applies to the c
 the start of the next game in a batch queue. Cancellation is checked during copying and verification.
 A cancelled move leaves the source intact and may leave a partial destination. Recovery can resume the
 operation before the manifest commit begins: it verifies and reuses complete destination components,
-and removes and recopies incomplete or corrupt ones. You can also roll back the partial copy.
+and repairs incomplete or corrupt components after the checks above. Free space is checked per
+filesystem for outstanding writes. A component that needs recopying is checked again after its
+partial copy is removed. You can also roll back the partial copy.
 Cancellation is intentionally ignored once the manifest commit begins so that the library database
 and manifests cannot be left in a half-updated state.
 
@@ -162,7 +189,9 @@ batch requirement (including the safety margin) before queueing.
 - If the destination already has a shader cache for the game, the existing cache is kept
   and the source cache is not copied; the source cache is left in the old library and can
   be removed manually. Steam regenerates shader caches safely.
-- xattrs, ACLs and file capabilities are not preserved. Sparse holes are copied by data extent when supported; unsupported filesystems fall back to a normal copy. Symlinks, modes and mtimes are preserved best-effort.
+- xattrs, ACLs and file capabilities are not preserved. Sparse holes are copied by data extent when supported; unsupported filesystems fall back to a normal copy. Symlinks, ordinary permissions and mtimes are preserved best-effort. The mover strips setuid,
+  setgid and sticky bits. Scans reject filenames and symlink targets that cannot round-trip through
+  the app's text encoding.
 - Flatpak builds cannot detect host Steam/Wine processes without a host-spawn permission; do not
   ship a Flatpak build without validating that path.
 - A network filesystem destination is refused; only local block-backed filesystems are

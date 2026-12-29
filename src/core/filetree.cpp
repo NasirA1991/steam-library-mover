@@ -3,7 +3,10 @@
 
 #include "fileops.h"
 
+#include <QCryptographicHash>
+#include <QDataStream>
 #include <QDir>
+#include <algorithm>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -68,7 +71,7 @@ QString reservedDeviceReason(const QString &name)
 }
 
 bool scanDirectory(const QString &absolutePath, const QString &relativePath, FileTree &tree,
-                   QSet<QString> &seenInodes, int depth, QString *error)
+                   QSet<QString> &seenInodes, int depth, QString *error, const std::function<bool()> &cancel)
 {
     if (depth > 256) {
         if (error)
@@ -83,12 +86,37 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
     }
 
     bool ok = true;
-    while (dirent *entry = ::readdir(dir)) {
+    for (;;) {
+        if (cancel && cancel()) {
+            if (error)
+                *error = QStringLiteral("Scan cancelled before any files were changed.");
+            ok = false;
+            break;
+        }
+        errno = 0;
+        const dirent *entry = ::readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                if (error)
+                    *error = QStringLiteral("Cannot enumerate %1: %2").arg(absolutePath, errnoString());
+                ok = false;
+            }
+            break;
+        }
         const QByteArray rawName(entry->d_name);
         if (rawName == "." || rawName == "..")
             continue;
 
         const QString name = QFile::decodeName(rawName);
+        // Linux permits arbitrary bytes. Never silently copy a different name.
+        if (QFile::encodeName(name) != rawName) {
+            if (error)
+                *error = QStringLiteral("Unrepresentable filename in %1 (bytes: %2). "
+                                        "Back up the file and check its name for invalid UTF-8.")
+                             .arg(absolutePath, QString::fromLatin1(rawName.toHex()));
+            ok = false;
+            break;
+        }
         const QString childAbsolute = absolutePath + QLatin1Char('/') + name;
         const QString childRelative =
             relativePath.isEmpty() ? name : relativePath + QLatin1Char('/') + name;
@@ -105,6 +133,8 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
         fileEntry.relativePath = childRelative;
         fileEntry.mtimeSec = st.st_mtim.tv_sec;
         fileEntry.mtimeNsec = st.st_mtim.tv_nsec;
+        fileEntry.ctimeSec = st.st_ctim.tv_sec;
+        fileEntry.ctimeNsec = st.st_ctim.tv_nsec;
         fileEntry.mode = static_cast<quint32>(st.st_mode & 07777);
         fileEntry.device = static_cast<quint64>(st.st_dev);
         fileEntry.inode = static_cast<quint64>(st.st_ino);
@@ -121,6 +151,13 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
                 break;
             }
             fileEntry.symlinkTarget = QString::fromUtf8(*target);
+            if (fileEntry.symlinkTarget.toUtf8() != *target) {
+                if (error)
+                    *error = QStringLiteral("Unrepresentable symlink target at %1. "
+                                            "Check the target for invalid UTF-8.").arg(childAbsolute);
+                ok = false;
+                break;
+            }
             fileEntry.size = 0;
             tree.symlinkCount++;
             tree.entries.append(fileEntry);
@@ -131,7 +168,7 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             fileEntry.type = FileEntryType::Directory;
             tree.directoryCount++;
             tree.entries.append(fileEntry);
-            if (!scanDirectory(childAbsolute, childRelative, tree, seenInodes, depth + 1, error)) {
+            if (!scanDirectory(childAbsolute, childRelative, tree, seenInodes, depth + 1, error, cancel)) {
                 ok = false;
                 break;
             }
@@ -144,11 +181,14 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             tree.fileCount++;
             tree.logicalBytes += fileEntry.size;
 
-            const QString inodeKey = QStringLiteral("%1:%2").arg(fileEntry.device).arg(fileEntry.inode);
-            if (fileEntry.linkCount <= 1 || !seenInodes.contains(inodeKey)) {
+            if (fileEntry.linkCount <= 1) {
                 tree.uniqueBytes += fileEntry.size;
-                if (fileEntry.linkCount > 1)
-                    seenInodes.insert(inodeKey);
+            } else {
+                const QString key = QStringLiteral("%1:%2").arg(fileEntry.device).arg(fileEntry.inode);
+                if (!seenInodes.contains(key)) {
+                    seenInodes.insert(key);
+                    tree.uniqueBytes += fileEntry.size;
+                }
             }
             tree.entries.append(fileEntry);
             continue;
@@ -166,7 +206,38 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
 
 } // namespace
 
-FileTree FileTree::scan(const QString &rootPath)
+// Compare the exact set of entries seen during verification, regardless of
+// readdir order. ctime also catches same-size writes with a restored mtime.
+QByteArray FileTree::fingerprint() const
+{
+    if (!ok)
+        return {};
+    QVector<const FileEntry *> ordered;
+    ordered.reserve(entries.size());
+    for (const auto &entry : entries)
+        ordered.append(&entry);
+    std::sort(ordered.begin(), ordered.end(), [](const auto *a, const auto *b) {
+        return a->relativePath < b->relativePath;
+    });
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray buffer;
+    QDataStream stream(&buffer, QIODevice::WriteOnly);
+    stream << rootDevice << rootInode;
+    for (const auto *entry : ordered) {
+        stream << entry->relativePath << int(entry->type) << entry->device << entry->inode
+               << entry->size << entry->mtimeSec << entry->mtimeNsec << entry->ctimeSec
+               << entry->ctimeNsec << entry->symlinkTarget;
+        if (buffer.size() >= 65536) {
+            hash.addData(buffer);
+            stream.device()->seek(0);
+            buffer.clear();
+        }
+    }
+    hash.addData(buffer);
+    return hash.result();
+}
+
+FileTree FileTree::scan(const QString &rootPath, const std::function<bool()> &cancel)
 {
     FileTree tree;
     tree.root = QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
@@ -182,7 +253,9 @@ FileTree FileTree::scan(const QString &rootPath)
     }
 
     QSet<QString> seenInodes;
-    tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error);
+    tree.rootDevice = st.st_dev;
+    tree.rootInode = st.st_ino;
+    tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error, cancel);
     return tree;
 }
 

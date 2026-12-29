@@ -2,6 +2,7 @@
 #include "planner.h"
 
 #include "appmanifest.h"
+#include "fileops.h"
 #include "filetree.h"
 #include "library.h"
 #include "mountinfo.h"
@@ -11,7 +12,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QDir>
 #include <algorithm>
 
 #include <cmath>
@@ -386,7 +386,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
     FileTree gameTree = FileTree::scan(sourceGame);
     if (!gameTree.ok) {
         addIssue(plan, Severity::Blocker, QStringLiteral("scan-game-failed"),
-                 QStringLiteral("Cannot scan the game directory"), gameTree.error);
+                 QStringLiteral("Cannot scan the game directory for %1").arg(game->name), gameTree.error);
     } else {
         addUnsupportedTypes(plan, gameTree, ComponentKind::Game);
         if (destinationExists(destGame)) {
@@ -500,7 +500,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
         FileTree prefixTree = FileTree::scan(resolvedSourcePrefix);
         if (!prefixTree.ok) {
             addIssue(plan, Severity::Blocker, QStringLiteral("scan-prefix-failed"),
-                     QStringLiteral("Cannot scan the Proton prefix"), prefixTree.error);
+                     QStringLiteral("Cannot scan the Proton prefix for %1").arg(game->name), prefixTree.error);
         } else {
             if (destinationExists(resolvedDestPrefix)) {
                 addIssue(plan, Severity::Blocker, QStringLiteral("destination-prefix-exists"),
@@ -677,6 +677,11 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
                  usage.gameUsers.join(QStringLiteral(", ")));
     }
 
+    QString pathError;
+    if (!validateComponentPaths(plan, &pathError))
+        addIssue(plan, Severity::Blocker, QStringLiteral("unsafe-component-path"),
+                 QStringLiteral("This layout cannot be recovered safely"), pathError);
+
     for (const Component &component : plan.components)
         plan.totalBytes += component.bytes;
 
@@ -709,6 +714,44 @@ bool MovePlanner::refreshVdfSnapshot(MovePlan &plan, QString *error)
 }
 
 
+// Apply the same layout restrictions before copying, at commit and during recovery.
+// Only the library-wide compatdata link may redirect a component outside its library.
+bool MovePlanner::validateComponentPaths(const MovePlan &plan, QString *error)
+{
+    const auto check = [&](const Component &component, const QString &path, const QString &library) {
+        const QString apps = joinPath(library, QStringLiteral("steamapps"));
+        if (QFileInfo(apps).isSymLink() || QFileInfo(path).isSymLink())
+            return false;
+        if (component.kind == ComponentKind::Prefix) {
+            const QFileInfo compat(joinPath(apps, QStringLiteral("compatdata")));
+            const QString root = compat.isSymLink() ? compat.canonicalFilePath() : compat.absoluteFilePath();
+            if (root.isEmpty() || path != joinPath(root, QString::number(plan.game.appId)))
+                return false;
+            return !component.skip || (component.source == component.destination && QFileInfo(path).isDir());
+        }
+        QString parent = QFileInfo(path).absolutePath();
+        while (parent != apps) {
+            if (!pathIsWithin(parent, apps) || QFileInfo(parent).isSymLink())
+                return false;
+            const QString next = QFileInfo(parent).absolutePath();
+            if (next == parent)
+                return false;
+            parent = next;
+        }
+        return true;
+    };
+    for (const auto &component : plan.components) {
+        if (!check(component, component.source, plan.sourceLibraryPath)
+            || !check(component, component.destination, plan.destLibraryPath)) {
+            if (error)
+                *error = QStringLiteral("%1 path is redirected or no longer shared: %2 → %3")
+                             .arg(componentKindName(component.kind), component.source, component.destination);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &mounts, QString *error)
 {
     const auto fail = [&](const QString &message) {
@@ -724,7 +767,7 @@ bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &m
             return fail(QStringLiteral("%1 is now mounted read-only: %2").arg(label, path));
         if (mount.isNetwork())
             return fail(QStringLiteral("%1 is now on a network filesystem: %2").arg(label, path));
-        if (mount.freeBytes > 0 && needed > 0 && mount.freeBytes < needed)
+        if (mount.totalBytes > 0 && mount.freeBytes < needed)
             return fail(QStringLiteral("%1 no longer has enough free space: %2")
                             .arg(label, mount.mountPoint));
         return true;
@@ -733,8 +776,17 @@ bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &m
         return false;
     if (!check(plan.destLibraryPath, 0, QStringLiteral("Destination library")))
         return false;
-    for (auto it = plan.bytesPerMount.constBegin(); it != plan.bytesPerMount.constEnd(); ++it) {
-        if (!check(it.key(), it.value(), QStringLiteral("Destination component")))
+    // A copied component is verified in place. Charge only outstanding writes,
+    // including the manifest, on the filesystem where each will actually land.
+    QMap<QString, quint64> outstanding;
+    for (const auto &component : plan.components) {
+        if (component.skip)
+            continue;
+        const auto mount = mounts.forPath(component.destination);
+        if (!pathExistsNoFollow(component.destination))
+            outstanding[mount.mountPoint] += component.bytes;
+        if (!check(component.destination, outstanding.value(mount.mountPoint),
+                   componentKindName(component.kind)))
             return false;
     }
     return true;
@@ -777,11 +829,10 @@ bool MovePlanner::revalidate(const MovePlan &plan, const MountTable &mounts, QSt
         return fail(QStringLiteral("The source app manifest changed"));
 
     const QString rootVdf = plan.libraryFoldersPath;
-    QFile file(rootVdf);
-    if (!file.open(QIODevice::ReadOnly))
+    const auto raw = fsutil::readFile(rootVdf, 16 * 1024 * 1024);
+    if (!raw)
         return fail(QStringLiteral("Cannot reopen libraryfolders.vdf"));
-    const QByteArray raw = file.readAll();
-    if (QCryptographicHash::hash(raw, QCryptographicHash::Sha256) != plan.snapshot.vdfHash)
+    if (QCryptographicHash::hash(*raw, QCryptographicHash::Sha256) != plan.snapshot.vdfHash)
         return fail(QStringLiteral("libraryfolders.vdf changed while planning"));
 
     const QStringList prefixes = [&]() {
@@ -810,9 +861,7 @@ bool MovePlanner::revalidate(const MovePlan &plan, const MountTable &mounts, QSt
         return fail(QStringLiteral("A source or destination library is now mounted read-only"));
     if (currentSource.isNetwork() || currentDest.isNetwork())
         return fail(QStringLiteral("A source or destination library is now on a network filesystem"));
-    if (currentDest.freeBytes > 0 && currentDest.freeBytes < plan.totalBytes)
-        return fail(QStringLiteral("The destination no longer has enough free space"));
-    return true;
+    return validateComponentPaths(plan, error) && revalidateMountState(plan, mounts, error);
 }
 
 } // namespace slm

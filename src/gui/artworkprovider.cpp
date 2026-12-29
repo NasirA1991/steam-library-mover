@@ -60,6 +60,15 @@ void ArtworkProvider::setEnabled(bool enabled)
     m_enabled = enabled;
     if (!enabled) {
         m_queue.clear();
+        // abort() may emit finished synchronously. Detach callbacks first so
+        // a rapid re-enable cannot retry or publish an old request.
+        const auto replies = m_replies.keys();
+        m_replies.clear();
+        for (QNetworkReply *reply : replies) {
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+        }
         m_inFlight.clear();
         m_failed.clear();
     } else {
@@ -106,7 +115,7 @@ void ArtworkProvider::request(quint32 appId, const QString &localArtwork)
 
 void ArtworkProvider::processQueue()
 {
-    while (m_active < kMaxConcurrent && !m_queue.isEmpty()) {
+    while (m_replies.size() < kMaxConcurrent && !m_queue.isEmpty()) {
         const Pending pending = m_queue.dequeue();
         if (!m_enabled || m_failed.contains(pending.appId) || pending.attempt > 1) {
             m_inFlight.remove(pending.appId);
@@ -128,7 +137,11 @@ void ArtworkProvider::fetch(const Pending &pending)
 
     QNetworkReply *reply = m_network->get(request);
     m_replies.insert(reply, pending);
-    ++m_active;
+    reply->setReadBufferSize(kMaxArtworkBytes + 1);
+    connect(reply, &QNetworkReply::readyRead, this, [reply]() {
+        if (reply->bytesAvailable() > kMaxArtworkBytes)
+            reply->abort();
+    });
     connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 received, qint64 total) {
         if (received > kMaxArtworkBytes || total > kMaxArtworkBytes)
             reply->abort();
@@ -139,9 +152,9 @@ void ArtworkProvider::fetch(const Pending &pending)
 void ArtworkProvider::finishReply(QNetworkReply *reply)
 {
     const Pending pending = m_replies.take(reply);
-    --m_active;
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray data = reply->readAll();
+    const QByteArray data = reply->error() == QNetworkReply::NoError
+        ? reply->read(kMaxArtworkBytes + 1) : QByteArray();
     const bool jpeg = data.startsWith("\xFF\xD8\xFF");
     const bool png = data.startsWith("\x89PNG\r\n\x1a\n");
     const bool ok = reply->error() == QNetworkReply::NoError && status == 200

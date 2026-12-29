@@ -38,10 +38,11 @@ void LibraryItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
     const bool selected = option.state & QStyle::State_Selected;
     const QColor primary = selected ? option.palette.color(QPalette::HighlightedText)
                                     : option.palette.color(QPalette::Text);
-    const QColor secondary = selected
+    QColor secondary = selected
         ? option.palette.color(QPalette::HighlightedText)
-        : option.palette.color(QPalette::Disabled, QPalette::Text);
+        : option.palette.color(QPalette::Text);
 
+    secondary.setAlpha(195);
     const QRect content = option.rect.adjusted(9, 5, -9, -6);
     int textLeft = content.left();
     const QColor typeColor = index.data(ui::TypeColorRole).value<QColor>();
@@ -90,7 +91,7 @@ void LibraryItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
         painter->setPen(Qt::NoPen);
         painter->setBrush(track);
         painter->drawRoundedRect(barRect, 2.5, 2.5);
-        QColor fill = QColor(QStringLiteral("#2e8b57"));
+        QColor fill = option.palette.color(selected ? QPalette::HighlightedText : QPalette::Link);
         if (usage >= 95)
             fill = QColor(QStringLiteral("#c0392b"));
         else if (usage >= 80)

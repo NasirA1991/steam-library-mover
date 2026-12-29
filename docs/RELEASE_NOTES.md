@@ -1,63 +1,52 @@
-# Steam Library Mover v0.2.1 — public alpha
+# Steam Library Mover v0.3.0 — alpha
 
-**This is an alpha release of a tool that moves real game files. Read the safety notes and keep an
-independent backup of irreplaceable data.**
+**This alpha moves real game files and removes the originals after a successful move.**
+Keep an independent backup of irreplaceable saves and game data. Close Steam and all games
+before moving files.
 
-This release hardens the copy → verify → commit → cleanup transaction after an independent review of
-v0.2.0. It adds planned-size validation, closes rollback and resume edge cases, refuses volatile
-destinations, fixes a startup crash caused by saved sort preferences, and makes the transfer and
-recovery interface more honest about cancellation and commit state.
+## Library and transfer controls
 
-## What changed in 0.2.1
+- Use **List** for sortable columns or **Grid** for artwork. Both views use the same selection.
+  The window remembers your view. Press **Ctrl+F** to search and **Esc** in the search box to clear it.
+- Filters keep checked games in the batch. The count above the list identifies hidden selections.
+  **All visible** toggles the filtered games in both views. **Clear** removes all checks across libraries.
+- Right-click a grid tile for game actions or drag it to a library. Double-click or press
+  **Enter** to include the game and review the transfer. **Space** toggles its check.
+- The bar estimates free space while copying the reported game payload. Even on the same drive,
+  both copies must fit until cleanup. Review checks the selected extra components before starting.
+- The toolbar shows Steam status. Find **Show tools** in **View**, and Library Health,
+  NTFS Doctor, Recovery and Settings in **Tools**.
 
-### Safety and recovery
+## Transfers and recovery
 
-- **Planned-size validation** — the executor compares the bytes actually copied (or verified during
-  a resume) with the planned component size. A source that changed after planning now fails before
-  the manifest or library database is touched instead of completing with a partial game.
-- **Rollback after the VDF commit** — rollback now works while the source manifest still exists,
-  including the crash window between the `libraryfolders.vdf` update and source-manifest removal.
-- **Stricter journal validation** — destinations must stay inside the destination library, except
-  Proton prefixes under the destination's resolved `compatdata` target; a component whose
-  destination is also its source is refused. A crafted or corrupt journal can no longer make
-  rollback delete a shared prefix.
-- **Shared compatdata resume** — resume accepts valid moves whose Proton prefix lands under the
-  Steam root through a shared `compatdata` symlink.
-- **Volatile destinations are blockers** — tmpfs, ramfs and overlay destinations are refused,
-  matching the documented block-backed-filesystems guarantee.
-- **Temporary-file handling** — verification ignores both `.slm-part-*` and `.slm-link-*`
-  temporaries, and resume removes leftovers after reusing a verified component.
-- **Sparse-copy fallback** — a sparse copy that aborts partway resets its partial output and hash
-  before falling back to a normal copy.
-- **Cross-user lock detection** — a lock held by another user is detected even when the lock file is
-  not writable by the current user.
-- **Journal and log hardening** — journal reads are capped at 4 MiB, VDF `\x` escapes require
-  exactly two hex digits, `log.txt` is created with mode 0600 (repairing older logs), and
-  `recover --resume` execution failures exit with code 3 and print the journal path.
+Quick mode skips unnecessary hashing. Full verification remains the default. The mover checks
+for source changes during copying and reads back the Steam metadata before removing the
+source manifest. Recovery checks both component paths against the game manifest. If the source
+has shrunk, or Steam has made independent changes to the library database, preserve both copies
+and review the [recovery guidance](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/docs/SAFETY.md#backups-and-journal).
 
-### Interface
+A new library can receive its first Proton prefix even if a transfer was interrupted before
+the mover created `steamapps/compatdata`. Recovery also accepts this state in 0.2.1 journals.
+The dialog explains why resume is unavailable. Rollback scans run in the background. You can
+cancel those checks before rollback starts changing files.
 
-- **Startup crash fixed** — a saved sort mode other than "name" no longer crashes the window while
-  it is being constructed.
-- **Honest commit state** — once the manifest commit starts, Cancel is disabled and explained; the
-  Recovery dialog prevents re-entrant resume/rollback while keeping its progress dialog cancellable.
-- **Closing during a commit** — the window now warns that the current game must finish and does not
-  offer a cancel that the executor ignores.
-- **Sleep inhibition** — D-Bus calls are bounded to two seconds, a failure is reported to the user,
-  and a hung system bus no longer freezes the window for the default timeout.
-- **Artwork setting** — `SLM_DISABLE_ARTWORK=1` stays authoritative and disables the Settings
-  checkbox without overwriting the saved preference.
+Recovery checks that destination components belong to this operation and that shared Proton
+prefixes still resolve to the recorded path. Older journals need a complete matching copy for
+any component already present. Resume checks space for outstanding writes on each drive.
+Planning rejects symlinked game directory parents such as `steamapps/common` before copying.
 
-### Development and testing
+If a save changes after verification, the mover checks the source again before commit and during
+cleanup. Inspect any preserved source files for newer saves before removing them.
 
-- The GUI tests compile on the project's Qt 6.4 minimum and no longer hang when the build or
-  temporary directory is on tmpfs/ramfs/overlay.
-- `SLM_MOUNTINFO_FILE` provides a deterministic mount table for tests and debugging.
-- The test suite now covers the planned-size, rollback, resume-prefix, volatile-destination,
-  journal-mode and stray-temp cases.
+If the mover cannot record the cleanup phase after committing the destination, it keeps the
+source payload. If it cannot save completion, Recovery may still list the operation. Check the
+log and both libraries before cleaning up any leftover files.
 
 ## Safety notes
 
+- A filename or symlink target that cannot round-trip through UTF-8 blocks the affected move.
+  Back up the game, check the reported directory and repair the affected names or links before
+  rescanning. Avoid bulk renaming because mods and saves may refer to those paths.
 - Full SHA-256 verification remains the default. Quick verification checks paths and sizes only and
   cannot detect same-size corruption.
 - Planned-size validation compares total component bytes. It catches a source that grows or shrinks
@@ -71,7 +60,7 @@ recovery interface more honest about cancellation and commit state.
 
 ## Installation
 
-Download one of the release assets:
+Build from source using the [README](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/README.md#build-from-source). Published releases provide these assets.
 
 - `Steam_Library_Mover-x86_64.AppImage` — portable artifact.
 - `steam-library-mover-*.pkg.tar.zst` — Arch Linux / CachyOS package.

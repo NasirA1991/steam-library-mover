@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gui/dragsupport.h"
 #include "gui/gamemodel.h"
+#include "gui/gamegrid.h"
+#include <QMenu>
+#include <QContextMenuEvent>
 #include "gui/mainwindow.h"
 #include "core/scancache.h"
 
@@ -18,6 +21,11 @@
 #include <QMimeData>
 #include <QDir>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListView>
+#include <QHeaderView>
+#include <QProgressBar>
+#include "gui/theme.h"
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
@@ -43,6 +51,11 @@ private slots:
     void initTestCase();
     void startupAndSelection();
     void checkboxesDetailsAndTransferStrip();
+    void gridAndFilteredSelection();
+    void themeRefreshKeepsDriveIcons();
+    void capacityShortfall();
+    void gridActions();
+    void duplicateDriveLabels();
     void dragDropTarget();
     void healthDialogOpens();
     void batchMoveFlow();
@@ -83,6 +96,16 @@ void GuiTest::startupAndSelection()
                                  && table->model()->rowCount() > 0,
                              8000);
     QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+    QCOMPARE(table->model()->rowCount(), 1);
+    auto *search = window.findChild<QLineEdit *>(QStringLiteral("search"));
+    QVERIFY(search);
+    table->setFocus();
+    QTest::keyClick(table, Qt::Key_F, Qt::ControlModifier);
+    QTRY_VERIFY(search->hasFocus());
+    QTest::keyClicks(search, "missing game");
+    QCOMPARE(table->model()->rowCount(), 0);
+    QTest::keyClick(search, Qt::Key_Escape);
+    QVERIFY(search->text().isEmpty());
     QCOMPARE(table->model()->rowCount(), 1);
     auto *model = qobject_cast<GameTableModel *>(table->model());
     QCOMPARE(model->index(0, GameTableModel::StatusColumn).data().toString(), QString());
@@ -212,6 +235,219 @@ void GuiTest::checkboxesDetailsAndTransferStrip()
     QCOMPARE(model->checkedAppIds().size(), 0);
     QVERIFY(summary->text().contains(QStringLiteral("Select games")));
     window.close();
+}
+
+void GuiTest::duplicateDriveLabels()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const auto root = testutil::makeFixtureSteam(temp);
+    qputenv("SLM_STEAM_ROOT", root.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const auto a = temp.filePath("a/Games");
+    const auto b = temp.filePath("b/Games");
+    QVERIFY(QDir().mkpath(a + "/steamapps"));
+    QVERIFY(QDir().mkpath(b + "/steamapps"));
+    auto vdf = testutil::libraryFoldersText(root, {{a, {}}, {b, {}}});
+    vdf.replace("\"label\"\t\t\"\"", "\"label\"\t\t\"SSD\"");
+    QVERIFY(testutil::writeFile(root + "/steamapps/libraryfolders.vdf", vdf.toUtf8()));
+    MainWindow window;
+    window.show();
+    auto *dest = window.findChild<QComboBox *>("destination");
+    QVERIFY(dest);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && dest->count() == 4, 8000);
+    const auto first = dest->itemText(dest->findData(a));
+    const auto second = dest->itemText(dest->findData(b));
+    QVERIFY(first != second);
+    QVERIFY(first.contains(" (2)") || second.contains(" (2)"));
+}
+
+void GuiTest::gridActions()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STEAM_ROOT", testutil::makeFixtureSteam(temp).toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    MainWindow window;
+    window.show();
+    auto *grid = window.findChild<GameGrid *>("gameGrid");
+    QVERIFY(grid && grid->dragEnabled());
+    window.findChild<QToolButton *>("gridView")->click();
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && grid->model()->rowCount() == 1, 8000);
+    const auto tile = grid->model()->index(0, GameTableModel::NameColumn);
+    QTRY_VERIFY(grid->visualRect(tile).isValid());
+    const auto point = grid->visualRect(tile).center();
+    bool hasOpenFolder = false;
+    QTimer::singleShot(0, &window, [&] {
+        if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+            for (auto *action : menu->actions())
+                hasOpenFolder |= action->text() == "Open install folder";
+            menu->close();
+        }
+    });
+    QContextMenuEvent context(QContextMenuEvent::Mouse, point, grid->viewport()->mapToGlobal(point));
+    QApplication::sendEvent(grid->viewport(), &context);
+    QVERIFY(hasOpenFolder);
+    QCOMPARE(tile.siblingAtColumn(0).data(Qt::CheckStateRole).toInt(), int(Qt::Unchecked));
+    QSignalSpy review(grid, &GameGrid::reviewRequested);
+    const auto closePrompt = [] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            box->accept();
+    };
+    QTest::mouseClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    QTimer::singleShot(0, &window, closePrompt);
+    QTest::mouseDClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    QTest::mouseRelease(grid->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    QCOMPARE(review.count(), 1);
+    QCOMPARE(tile.siblingAtColumn(0).data(Qt::CheckStateRole).toInt(), int(Qt::Checked));
+    QTimer::singleShot(0, &window, closePrompt);
+    QTest::keyClick(grid, Qt::Key_Return);
+    QCOMPARE(review.count(), 2);
+    window.findChild<QToolButton *>("listView")->click();
+}
+
+void GuiTest::capacityShortfall()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STEAM_ROOT", testutil::makeFixtureSteam(temp).toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    QVERIFY(testutil::writeFile(temp.filePath("libraryA/steamapps/appmanifest_12345.acf"),
+        testutil::manifestText(12345, "Test Game", "Test Game", 4, 1ULL << 60).toUtf8()));
+    MainWindow window;
+    window.show();
+    auto *table = window.findChild<QTableView *>("gameTable");
+    auto *dest = window.findChild<QComboBox *>("destination");
+    auto *projection = window.findChild<QLabel *>("transferProjection");
+    auto *review = window.findChild<QPushButton *>("reviewButton");
+    QVERIFY(table && dest && projection && review);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && table->model()->rowCount() == 1, 8000);
+    dest->setCurrentIndex(dest->findData(temp.filePath("libraryB")));
+    table->selectRow(0);
+    QVERIFY2(projection->text().contains("short by"), qPrintable(projection->text()));
+    QVERIFY(!review->isEnabled());
+    window.findChild<QToolButton *>("clearSelection")->click();
+    QVERIFY(projection->text().contains("free"));
+}
+
+void GuiTest::themeRefreshKeepsDriveIcons()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STEAM_ROOT", testutil::makeFixtureSteam(temp).toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    MainWindow window;
+    window.show();
+    auto *list = window.findChild<QListWidget *>("libraryList");
+    auto *dest = window.findChild<QComboBox *>("destination");
+    QVERIFY(list && dest);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && list->count() > 1, 8000);
+    dest->setCurrentIndex(1);
+    const auto path = dest->currentData();
+    for (auto theme : {ui::Theme::Dark, ui::Theme::Light, ui::Theme::System}) {
+        const auto key = dest->itemIcon(1).cacheKey();
+        ui::applyTheme(theme);
+        QVERIFY(QMetaObject::invokeMethod(&window, "refreshTheme"));
+        QVERIFY(!list->item(1)->icon().isNull());
+        QCOMPARE(dest->currentData(), path);
+        QVERIFY(!dest->itemIcon(1).isNull());
+        QVERIFY(key != dest->itemIcon(1).cacheKey());
+    }
+}
+
+void GuiTest::gridAndFilteredSelection()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = testutil::makeFixtureSteam(temp);
+    qputenv("SLM_STEAM_ROOT", root.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const QString library = temp.filePath("libraryA/steamapps");
+    QVERIFY(testutil::writeFile(library + "/common/Second/file", "demo"));
+    QVERIFY(testutil::writeFile(library + "/appmanifest_12346.acf",
+                                testutil::manifestText(12346, "Second", "Second", 4, 4).toUtf8()));
+    QSettings().setValue("window/grid", false);
+    {
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>("gameTable");
+        auto *grid = window.findChild<QListView *>("gameGrid");
+        auto *search = window.findChild<QLineEdit *>("search");
+        auto *gridButton = window.findChild<QToolButton *>("gridView");
+        auto *listButton = window.findChild<QToolButton *>("listView");
+        auto *summary = window.findChild<QLabel *>("transferSummary");
+        auto *count = window.findChild<QLabel *>("selectionCount");
+        QVERIFY(table && grid && search && gridButton && listButton && summary && count);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && table->model()->rowCount() == 2, 8000);
+        auto *model = qobject_cast<GameTableModel *>(table->model());
+        QVERIFY(model && grid->model() == model);
+        gridButton->click();
+        QVERIFY(grid->isVisible());
+        const auto first = model->index(0, GameTableModel::NameColumn);
+        QTRY_VERIFY(grid->visualRect(first).isValid());
+        QTest::mouseClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          grid->visualRect(first).center());
+        QCOMPARE(model->checkedAppIds(), QVector<quint32>{12346});
+        QVERIFY(first.data(Qt::AccessibleTextRole).toString().endsWith(", checked"));
+        auto *all = window.findChild<QCheckBox *>("allVisible");
+        QVERIFY(all && all->isVisible());
+        QCOMPARE(all->checkState(), Qt::PartiallyChecked);
+        all->click();
+        QCOMPARE(model->checkedAppIds().size(), 2);
+        all->click();
+        QVERIFY(model->checkedAppIds().isEmpty());
+        QTest::keyClick(grid, Qt::Key_Space);
+        QTest::keyClick(grid, Qt::Key_Space);
+        QVERIFY(model->checkedAppIds().isEmpty());
+        listButton->click();
+        table->selectRow(0);
+        QVERIFY(table->selectionModel()->hasSelection());
+        gridButton->click();
+        QTest::keyClick(grid, Qt::Key_Space);
+        QVERIFY(model->checkedAppIds().isEmpty());
+        QVERIFY(!table->selectionModel()->hasSelection());
+        QTest::keyClick(grid, Qt::Key_Space);
+        listButton->click();
+        search->setText("Test Game");
+        QCOMPARE(model->rowCount(), 1);
+        QCOMPARE(model->hiddenCheckedCount(), 1);
+        QVERIFY(count->text().contains("1 hidden"));
+        auto *header = table->horizontalHeader();
+        QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          QPoint(header->sectionViewportPosition(0) + 10, header->height() / 2));
+        QCOMPARE(model->checkedAppIds().size(), 2);
+        QVERIFY(summary->text().contains("2 games selected"));
+        auto *dest = window.findChild<QComboBox *>("destination");
+        QVERIFY(dest);
+        dest->setCurrentIndex(dest->findData(temp.filePath("libraryB")));
+        auto *capacity = window.findChild<QProgressBar *>("capacity");
+        QVERIFY(capacity && capacity->isVisible());
+        QVERIFY(capacity->toolTip().contains("Payload only"));
+        QVERIFY(window.findChild<QLabel *>("transferProjection")->text().contains("during payload copy"));
+        all->click();
+        QCOMPARE(model->checkedAppIds(), QVector<quint32>{12346});
+        QCOMPARE(model->hiddenCheckedCount(), 1);
+        window.findChild<QToolButton *>("clearSelection")->click();
+        search->clear();
+        QVERIFY(model->checkedAppIds().isEmpty());
+        gridButton->click();
+        window.close();
+    }
+    MainWindow restored;
+    restored.show();
+    QTRY_VERIFY_WITH_TIMEOUT(!restored.isScanning(), 8000);
+    QVERIFY(restored.findChild<QListView *>("gameGrid")->isVisible());
+    restored.findChild<QToolButton *>("listView")->click();
 }
 
 void GuiTest::dragDropTarget()

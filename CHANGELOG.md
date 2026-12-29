@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+- The mover checks for source changes after verification and preserves changed files during cleanup.
+- Recovery tracks destination components created by each transfer, checks shared Proton paths
+  and calculates space for outstanding copies. Planning rejects redirected game directories.
+- Opening the grid menu leaves the transfer selection unchanged.
+- Switch between the compact list and artwork grid. The window remembers the last view.
+- Search and library filters keep checked games in the transfer. The summary shows how many
+  are hidden. The list header toggles visible games and Clear removes every check.
+- The transfer bar estimates free space during the payload copy and shows any shortfall.
+  Libraries with identical names get distinct labels. Theme changes refresh both sets of icons.
+- Grid supports review with Enter or double-click, the game menu and dragging to a library.
+  **All visible** toggles the filtered games from either view.
+- Recovery handles a new destination without a Proton directory, including interrupted 0.2.1
+  transfers. Rollback checks run in the background and can be cancelled before cleanup.
+- If the cleanup phase cannot be recorded, the mover keeps the source files. A failed final
+  journal write now raises a warning after the transfer.
+- Resume and rollback check the game, component paths and original manifests. Recovery preserves
+  destination copies if the source size has changed. Rollback leaves unrelated Steam database
+  edits intact.
+- The mover checks journal writes at commit boundaries, reads Steam metadata back before removing
+  the source manifest and checks for running games before each source cleanup.
+- Copying detects changes to open source files, drops special permission bits and rejects names
+  and symlink targets that cannot be copied losslessly. Long link names now work.
+- Quick transfers skip unused payload hashes. Scans avoid formatting inode keys for ordinary
+  files. Recovery collects stray temporary files during verification, preserving matching game files.
+- Turning off artwork cancels pending downloads. Press Ctrl+F to search and Esc in the search
+  box to clear it. Filter controls have accessible names.
+
 ## 0.2.1 — 2026-12-26
 
 - Restoring a saved non-default sort mode no longer crashes the window during startup; the sort

@@ -16,6 +16,7 @@ class FileTreeTest : public QObject
     Q_OBJECT
 private slots:
     void scanAndCount();
+    void rejectsLossyPaths();
     void windowsNames();
     void caseCollisions();
     void fat32Limit();
@@ -39,6 +40,23 @@ void FileTreeTest::scanAndCount()
     QCOMPARE(tree.symlinkCount, 1);
     QCOMPARE(tree.logicalBytes, 400ull);
     QCOMPARE(tree.uniqueBytes, 300ull);
+}
+
+void FileTreeTest::rejectsLossyPaths()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray base = QFile::encodeName(temp.path()) + '/';
+    const QByteArray link = base + "link";
+    QCOMPARE(::symlink("bad-\xff", link.constData()), 0);
+    QVERIFY(!FileTree::scan(temp.path()).ok);
+    QCOMPARE(::unlink(link.constData()), 0);
+    const QByteArray bad = base + "bad-\xff";
+    QCOMPARE(::symlink("target", bad.constData()), 0);
+    const FileTree tree = FileTree::scan(temp.path());
+    QCOMPARE(::unlink(bad.constData()), 0);
+    QVERIFY(!tree.ok);
+    QVERIFY(tree.error.contains(QStringLiteral("filename")));
 }
 
 void FileTreeTest::windowsNames()

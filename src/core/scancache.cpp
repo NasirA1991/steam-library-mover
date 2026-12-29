@@ -237,18 +237,10 @@ bool load(const SteamRoot &root, SteamScan *scan, QString *error)
             *error = QStringLiteral("No scan target");
         return false;
     }
-    QFile file(cachePath(root));
-    if (!file.open(QIODevice::ReadOnly)) {
-        if (error)
-            *error = QStringLiteral("No cached scan: %1").arg(file.errorString());
+    const auto data = fsutil::readFile(cachePath(root), 16 * 1024 * 1024, error);
+    if (!data)
         return false;
-    }
-    if (file.size() > 16 * 1024 * 1024) {
-        if (error)
-            *error = QStringLiteral("Cached scan is too large");
-        return false;
-    }
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    const QJsonDocument document = QJsonDocument::fromJson(*data);
     if (!document.isObject()) {
         if (error)
             *error = QStringLiteral("Invalid cached scan");

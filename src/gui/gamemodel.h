@@ -43,6 +43,7 @@ public:
     void setArtwork(quint32 appId, const QString &path);
     void setCheckedAppIds(const QSet<quint32> &appIds);
     QVector<quint32> checkedAppIds() const;
+    int hiddenCheckedCount() const;
     void applyFilters();
 
     int rowCount(const QModelIndex &parent = {}) const override;

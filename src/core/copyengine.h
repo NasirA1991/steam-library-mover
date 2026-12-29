@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QString>
+#include <QStringList>
 #include <QtGlobal>
 
 #include <functional>
@@ -39,17 +40,20 @@ public:
     static bool copyTree(const QString &source, const QString &destination, const ProgressFn &progress,
                          const CancelFn &cancelled, qint64 *bytesCopied = nullptr,
                          QString *error = nullptr, const PauseFn &paused = {},
-                         HashLookup *sourceHashes = nullptr);
+                         HashLookup *sourceHashes = nullptr, const QString &operationId = {});
 
     // Full verification may hash independent files in parallel. The progress
     // callback is serialized; callers must not assume it runs on their thread.
     // sourceBytes, when not null, receives the source tree's unique byte total
     // (hardlinks counted once) so callers can compare it with the planned size.
+    // Resume may collect destination-only copy temporaries for cleanup.
+    // Without this output, verification requires an exact tree.
     static bool verifyTree(const QString &source, const QString &destination, bool fullHash,
                            QString *error = nullptr, const CancelFn &cancelled = {},
                            const ProgressFn &progress = {},
                            const HashLookup *sourceHashes = nullptr,
-                           VerifyStats *stats = nullptr, quint64 *sourceBytes = nullptr);
+                           VerifyStats *stats = nullptr, quint64 *sourceBytes = nullptr,
+                           QStringList *strayTemps = nullptr, QByteArray *sourceFingerprint = nullptr);
 };
 
 } // namespace slm

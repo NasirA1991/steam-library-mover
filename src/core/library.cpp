@@ -47,17 +47,10 @@ LibraryLoadResult loadLibraries(const SteamRoot &root, const MountTable &mounts)
     LibraryLoadResult result;
     result.vdfPath = joinPath(root.path, QStringLiteral("steamapps/libraryfolders.vdf"));
 
-    QFile file(result.vdfPath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        result.error = QStringLiteral("Cannot read %1: %2").arg(result.vdfPath, file.errorString());
+    const auto raw = fsutil::readFile(result.vdfPath, kMaxVdfSize, &result.error);
+    if (!raw)
         return result;
-    }
-    if (file.size() > kMaxVdfSize) {
-        result.error = QStringLiteral("%1 is unexpectedly large").arg(result.vdfPath);
-        return result;
-    }
-    result.vdfRaw = file.readAll();
-    file.close();
+    result.vdfRaw = *raw;
 
     QString parseError;
     int offset = 0;
@@ -239,18 +232,10 @@ bool LibraryFoldersFile::load(const QString &path, QString *error)
 {
     m_path = path;
     m_loaded = false;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        if (error)
-            *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
+    const auto data = fsutil::readFile(path, kMaxVdfSize, error);
+    if (!data)
         return false;
-    }
-    if (file.size() > kMaxVdfSize) {
-        if (error)
-            *error = QStringLiteral("%1 is unexpectedly large").arg(path);
-        return false;
-    }
-    m_raw = file.readAll();
+    m_raw = *data;
     const auto document = VdfDocument::parse(m_raw, error);
     if (!document)
         return false;

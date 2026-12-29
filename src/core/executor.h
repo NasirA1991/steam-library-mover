@@ -31,7 +31,8 @@ public:
                                const PauseFn &paused = {});
 
     static QList<QJsonObject> unfinishedOperations();
-    static bool rollbackOperation(const QJsonObject &journal, QString *error = nullptr);
+    static bool rollbackOperation(const QJsonObject &journal, QString *error = nullptr,
+                                  const CancelFn &cancel = {});
 };
 
 } // namespace slm

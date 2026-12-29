@@ -46,5 +46,4 @@ private:
     QHash<QNetworkReply *, Pending> m_replies;
     QString m_cacheDir;
     bool m_enabled = true;
-    int m_active = 0;
 };

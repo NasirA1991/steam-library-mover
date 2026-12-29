@@ -474,6 +474,8 @@ int commandRecover(const QCommandLineParser &parser, const MountTable &mounts)
             }
             return 1;
         }
+        if (!result.error.isEmpty())
+            err << result.error << '\n';
         out << "Resumed and completed " << opId << '\n';
         return 0;
     }

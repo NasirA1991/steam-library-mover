@@ -127,6 +127,10 @@ Use exactly one of `--list`, `--resume` or `--rollback`. Resume is available onl
 interrupted before the Steam manifest commit. Rollback is available only while the source manifest
 still exists. Both commands refuse to run while Steam or a game is using the affected data.
 
+Recovery can refuse a replaced destination, unexpected files or a changed shared Proton path.
+For older journals it verifies existing copies in full. Preserve both copies and consult
+[the recovery checks](SAFETY.md#backups-and-journal) before manual cleanup.
+
 The desktop **Recovery** dialog provides the same operations with a progress window and access to
 the operation log. For a long resume, prefer the desktop application.
 
