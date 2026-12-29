@@ -6,7 +6,6 @@
 #include "fileops.h"
 
 #include <QCryptographicHash>
-#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -254,7 +253,7 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                      const CopyEngine::ProgressFn &progress, qint64 *bytesCopied,
                      const CopyEngine::CancelFn &cancelled, const CopyEngine::PauseFn &paused,
                      std::vector<char> &buffer, QString *error,
-                     CopyEngine::FileHash *hashOut = nullptr)
+                     CopyEngine::FileHash *hashOut, const QString &operationId)
 {
     const QByteArray sourceName = QFile::encodeName(source);
     const int input = ::open(sourceName.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -280,9 +279,7 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
     // it can drop readahead and writeback the destination in order.
     (void)::posix_fadvise(input, 0, 0, POSIX_FADV_SEQUENTIAL);
     const QString temporary = QFileInfo(destination).absolutePath() + QStringLiteral("/.slm-part-")
-        + QString::number(::getpid()) + QLatin1Char('-')
-        + QString::number(static_cast<qulonglong>(QDateTime::currentMSecsSinceEpoch()))
-        + QLatin1Char('-') + fsutil::uniqueSuffix();
+        + operationId + QLatin1Char('-') + fsutil::uniqueSuffix();
     const QByteArray temporaryName = QFile::encodeName(temporary);
     const int output = ::open(temporaryName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (output < 0) {
@@ -726,7 +723,7 @@ bool runVerifyJobs(const QVector<VerifyJob> &jobs, bool fullHash,
 bool CopyEngine::copyTree(const QString &source, const QString &destination,
                           const ProgressFn &progress, const CancelFn &cancelled,
                           qint64 *bytesCopiedOut, QString *error, const PauseFn &paused,
-                          HashLookup *sourceHashes)
+                          HashLookup *sourceHashes, const QString &operationId)
 {
     ensureHashInitialized();
     if (sourceHashes)
@@ -819,7 +816,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
                 break;
             }
             const QString temporary = QFileInfo(destPath).absolutePath()
-                + QStringLiteral("/.slm-link-") + fsutil::uniqueSuffix();
+                + QStringLiteral("/.slm-link-") + operationId + QLatin1Char('-') + fsutil::uniqueSuffix();
             const QByteArray temporaryName = QFile::encodeName(temporary);
             if (::symlink(entry.symlinkTarget.toUtf8().constData(), temporaryName.constData()) != 0) {
                 if (error)
@@ -864,7 +861,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
             if (hardLinks.contains(inodeKey)) {
                 const QString existing = hardLinks.value(inodeKey);
                 const QString temporary = QFileInfo(destPath).absolutePath()
-                    + QStringLiteral("/.slm-link-") + fsutil::uniqueSuffix();
+                    + QStringLiteral("/.slm-link-") + operationId + QLatin1Char('-') + fsutil::uniqueSuffix();
                 const QByteArray temporaryName = QFile::encodeName(temporary);
                 if (::link(QFile::encodeName(existing).constData(), temporaryName.constData()) != 0) {
                     if (error)
@@ -887,7 +884,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
             FileHash sourceHash;
             if (!copyRegularFile(source + QLatin1Char('/') + entry.relativePath, destPath, entry,
                                  progress, &bytesCopied, cancelled, paused, copyBuffer, error,
-                                 sourceHashes ? &sourceHash : nullptr)) {
+                                 sourceHashes ? &sourceHash : nullptr, operationId)) {
                 ok = false;
                 break;
             }
@@ -921,7 +918,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
                 FileHash sourceHash;
                 if (!copyRegularFile(job.sourcePath, job.destinationPath, *job.entry, progress,
                                      &bytesCopied, cancelled, paused, copyBuffer, error,
-                                     sourceHashes ? &sourceHash : nullptr)) {
+                                     sourceHashes ? &sourceHash : nullptr, operationId)) {
                     ok = false;
                     break;
                 }
@@ -980,7 +977,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
                     QString jobError;
                     if (!copyRegularFile(job.sourcePath, job.destinationPath, *job.entry,
                                          fileProgress, &fileBytes, cancel, paused, workerBuffer,
-                                         &jobError, sourceHashes ? &hash : nullptr)) {
+                                         &jobError, sourceHashes ? &hash : nullptr, operationId)) {
                         std::lock_guard<std::mutex> lock(state.mutex);
                         if (state.error.isEmpty()) {
                             state.error = jobError.isEmpty() ? QStringLiteral("Copy failed")
@@ -1038,7 +1035,8 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
 bool CopyEngine::verifyTree(const QString &source, const QString &destination, bool fullHash,
                             QString *error, const CancelFn &cancelled, const ProgressFn &progress,
                             const HashLookup *sourceHashes, VerifyStats *stats,
-                            quint64 *sourceBytes, QStringList *strayTemps)
+                            quint64 *sourceBytes, QStringList *strayTemps,
+                            QByteArray *sourceFingerprint)
 {
     if (strayTemps)
         strayTemps->clear();
@@ -1052,7 +1050,7 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
             *error = QStringLiteral("Cancelled by user");
         return false;
     }
-    FileTree sourceTree = FileTree::scan(source);
+    FileTree sourceTree = FileTree::scan(source, cancelled);
     if (cancelled && cancelled()) {
         if (error)
             *error = QStringLiteral("Cancelled by user");
@@ -1065,7 +1063,7 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
     }
     if (sourceBytes)
         *sourceBytes = sourceTree.uniqueBytes;
-    FileTree destTree = FileTree::scan(destination);
+    FileTree destTree = FileTree::scan(destination, cancelled);
     if (cancelled && cancelled()) {
         if (error)
             *error = QStringLiteral("Cancelled by user");
@@ -1153,6 +1151,8 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
     }
     if (!runVerifyJobs(hashJobs, fullHash, cancelled, progress, stats, error))
         return false;
+    if (sourceFingerprint)
+        *sourceFingerprint = sourceTree.fingerprint();
     if (strayTemps)
         *strayTemps = leftovers;
     return true;

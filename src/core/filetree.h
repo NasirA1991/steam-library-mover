@@ -19,6 +19,8 @@ struct FileEntry
     quint32 mode = 0;
     qint64 mtimeSec = 0;
     qint64 mtimeNsec = 0;
+    qint64 ctimeSec = 0;
+    qint64 ctimeNsec = 0;
     quint64 device = 0;
     quint64 inode = 0;
     quint64 linkCount = 0;
@@ -29,6 +31,8 @@ struct FileTree
 {
     QString root;
     QVector<FileEntry> entries;
+    quint64 rootDevice = 0;
+    quint64 rootInode = 0;
     quint64 logicalBytes = 0;
     quint64 uniqueBytes = 0;
     int fileCount = 0;
@@ -38,6 +42,7 @@ struct FileTree
     bool ok = false;
     QString error;
 
+    QByteArray fingerprint() const;
     static FileTree scan(const QString &rootPath, const std::function<bool()> &cancel = {});
 };
 

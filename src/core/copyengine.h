@@ -40,7 +40,7 @@ public:
     static bool copyTree(const QString &source, const QString &destination, const ProgressFn &progress,
                          const CancelFn &cancelled, qint64 *bytesCopied = nullptr,
                          QString *error = nullptr, const PauseFn &paused = {},
-                         HashLookup *sourceHashes = nullptr);
+                         HashLookup *sourceHashes = nullptr, const QString &operationId = {});
 
     // Full verification may hash independent files in parallel. The progress
     // callback is serialized; callers must not assume it runs on their thread.
@@ -53,7 +53,7 @@ public:
                            const ProgressFn &progress = {},
                            const HashLookup *sourceHashes = nullptr,
                            VerifyStats *stats = nullptr, quint64 *sourceBytes = nullptr,
-                           QStringList *strayTemps = nullptr);
+                           QStringList *strayTemps = nullptr, QByteArray *sourceFingerprint = nullptr);
 };
 
 } // namespace slm

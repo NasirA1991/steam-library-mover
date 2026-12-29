@@ -18,6 +18,7 @@ public:
                          QString *error = nullptr,
                          const QMap<QString, quint64> &reservedBytes = {});
 
+    static bool validateComponentPaths(const MovePlan &plan, QString *error);
     static bool revalidate(const MovePlan &plan, const MountTable &mounts, QString *error = nullptr);
     static bool revalidateMountState(const MovePlan &plan, const MountTable &mounts,
                                      QString *error = nullptr);

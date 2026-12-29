@@ -3,7 +3,10 @@
 
 #include "fileops.h"
 
+#include <QCryptographicHash>
+#include <QDataStream>
 #include <QDir>
+#include <algorithm>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -130,6 +133,8 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
         fileEntry.relativePath = childRelative;
         fileEntry.mtimeSec = st.st_mtim.tv_sec;
         fileEntry.mtimeNsec = st.st_mtim.tv_nsec;
+        fileEntry.ctimeSec = st.st_ctim.tv_sec;
+        fileEntry.ctimeNsec = st.st_ctim.tv_nsec;
         fileEntry.mode = static_cast<quint32>(st.st_mode & 07777);
         fileEntry.device = static_cast<quint64>(st.st_dev);
         fileEntry.inode = static_cast<quint64>(st.st_ino);
@@ -201,6 +206,37 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
 
 } // namespace
 
+// Compare the exact set of entries seen during verification, regardless of
+// readdir order. ctime also catches same-size writes with a restored mtime.
+QByteArray FileTree::fingerprint() const
+{
+    if (!ok)
+        return {};
+    QVector<const FileEntry *> ordered;
+    ordered.reserve(entries.size());
+    for (const auto &entry : entries)
+        ordered.append(&entry);
+    std::sort(ordered.begin(), ordered.end(), [](const auto *a, const auto *b) {
+        return a->relativePath < b->relativePath;
+    });
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray buffer;
+    QDataStream stream(&buffer, QIODevice::WriteOnly);
+    stream << rootDevice << rootInode;
+    for (const auto *entry : ordered) {
+        stream << entry->relativePath << int(entry->type) << entry->device << entry->inode
+               << entry->size << entry->mtimeSec << entry->mtimeNsec << entry->ctimeSec
+               << entry->ctimeNsec << entry->symlinkTarget;
+        if (buffer.size() >= 65536) {
+            hash.addData(buffer);
+            stream.device()->seek(0);
+            buffer.clear();
+        }
+    }
+    hash.addData(buffer);
+    return hash.result();
+}
+
 FileTree FileTree::scan(const QString &rootPath, const std::function<bool()> &cancel)
 {
     FileTree tree;
@@ -217,6 +253,8 @@ FileTree FileTree::scan(const QString &rootPath, const std::function<bool()> &ca
     }
 
     QSet<QString> seenInodes;
+    tree.rootDevice = st.st_dev;
+    tree.rootInode = st.st_ino;
     tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error, cancel);
     return tree;
 }

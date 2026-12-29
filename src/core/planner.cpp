@@ -677,6 +677,11 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
                  usage.gameUsers.join(QStringLiteral(", ")));
     }
 
+    QString pathError;
+    if (!validateComponentPaths(plan, &pathError))
+        addIssue(plan, Severity::Blocker, QStringLiteral("unsafe-component-path"),
+                 QStringLiteral("This layout cannot be recovered safely"), pathError);
+
     for (const Component &component : plan.components)
         plan.totalBytes += component.bytes;
 
@@ -709,6 +714,44 @@ bool MovePlanner::refreshVdfSnapshot(MovePlan &plan, QString *error)
 }
 
 
+// Apply the same layout restrictions before copying, at commit and during recovery.
+// Only the library-wide compatdata link may redirect a component outside its library.
+bool MovePlanner::validateComponentPaths(const MovePlan &plan, QString *error)
+{
+    const auto check = [&](const Component &component, const QString &path, const QString &library) {
+        const QString apps = joinPath(library, QStringLiteral("steamapps"));
+        if (QFileInfo(apps).isSymLink() || QFileInfo(path).isSymLink())
+            return false;
+        if (component.kind == ComponentKind::Prefix) {
+            const QFileInfo compat(joinPath(apps, QStringLiteral("compatdata")));
+            const QString root = compat.isSymLink() ? compat.canonicalFilePath() : compat.absoluteFilePath();
+            if (root.isEmpty() || path != joinPath(root, QString::number(plan.game.appId)))
+                return false;
+            return !component.skip || (component.source == component.destination && QFileInfo(path).isDir());
+        }
+        QString parent = QFileInfo(path).absolutePath();
+        while (parent != apps) {
+            if (!pathIsWithin(parent, apps) || QFileInfo(parent).isSymLink())
+                return false;
+            const QString next = QFileInfo(parent).absolutePath();
+            if (next == parent)
+                return false;
+            parent = next;
+        }
+        return true;
+    };
+    for (const auto &component : plan.components) {
+        if (!check(component, component.source, plan.sourceLibraryPath)
+            || !check(component, component.destination, plan.destLibraryPath)) {
+            if (error)
+                *error = QStringLiteral("%1 path is redirected or no longer shared: %2 → %3")
+                             .arg(componentKindName(component.kind), component.source, component.destination);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &mounts, QString *error)
 {
     const auto fail = [&](const QString &message) {
@@ -724,7 +767,7 @@ bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &m
             return fail(QStringLiteral("%1 is now mounted read-only: %2").arg(label, path));
         if (mount.isNetwork())
             return fail(QStringLiteral("%1 is now on a network filesystem: %2").arg(label, path));
-        if (mount.freeBytes > 0 && needed > 0 && mount.freeBytes < needed)
+        if (mount.totalBytes > 0 && mount.freeBytes < needed)
             return fail(QStringLiteral("%1 no longer has enough free space: %2")
                             .arg(label, mount.mountPoint));
         return true;
@@ -733,8 +776,17 @@ bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &m
         return false;
     if (!check(plan.destLibraryPath, 0, QStringLiteral("Destination library")))
         return false;
-    for (auto it = plan.bytesPerMount.constBegin(); it != plan.bytesPerMount.constEnd(); ++it) {
-        if (!check(it.key(), it.value(), QStringLiteral("Destination component")))
+    // A copied component is verified in place. Charge only outstanding writes,
+    // including the manifest, on the filesystem where each will actually land.
+    QMap<QString, quint64> outstanding;
+    for (const auto &component : plan.components) {
+        if (component.skip)
+            continue;
+        const auto mount = mounts.forPath(component.destination);
+        if (!pathExistsNoFollow(component.destination))
+            outstanding[mount.mountPoint] += component.bytes;
+        if (!check(component.destination, outstanding.value(mount.mountPoint),
+                   componentKindName(component.kind)))
             return false;
     }
     return true;
@@ -809,9 +861,7 @@ bool MovePlanner::revalidate(const MovePlan &plan, const MountTable &mounts, QSt
         return fail(QStringLiteral("A source or destination library is now mounted read-only"));
     if (currentSource.isNetwork() || currentDest.isNetwork())
         return fail(QStringLiteral("A source or destination library is now on a network filesystem"));
-    if (currentDest.freeBytes > 0 && currentDest.freeBytes < plan.totalBytes)
-        return fail(QStringLiteral("The destination no longer has enough free space"));
-    return true;
+    return validateComponentPaths(plan, error) && revalidateMountState(plan, mounts, error);
 }
 
 } // namespace slm
