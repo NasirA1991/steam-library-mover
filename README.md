@@ -39,7 +39,7 @@ It reviews the move first, refuses unsafe destinations, journals every operation
 source intact until the destination has been verified and the Steam manifest has been updated.
 The desktop app and CLI use the same move engine.
 
-**Development version** v0.3.0 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
+**Current public release** v0.3.0 (alpha). See the [release notes](docs/RELEASE_NOTES.md) and
 [roadmap decisions](docs/ROADMAP.md).
 
 ## Installation

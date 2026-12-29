@@ -59,7 +59,7 @@
   </keywords>
 
   <releases>
-    <release version="0.3.0" date="2026-12-28">
+    <release version="0.3.0" date="2026-12-29">
       <description>
         <p>Choose a compact list or artwork grid, keep selections across filters and preview destination capacity. Recovery checks for changed game files and independent Steam database edits.</p>
       </description>

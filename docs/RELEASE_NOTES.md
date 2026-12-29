@@ -23,7 +23,7 @@ Quick mode skips unnecessary hashing. Full verification remains the default. The
 for source changes during copying and reads back the Steam metadata before removing the
 source manifest. Recovery checks both component paths against the game manifest. If the source
 has shrunk, or Steam has made independent changes to the library database, preserve both copies
-and review the [recovery guidance](SAFETY.md#backups-and-journal).
+and review the [recovery guidance](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/docs/SAFETY.md#backups-and-journal).
 
 A new library can receive its first Proton prefix even if a transfer was interrupted before
 the mover created `steamapps/compatdata`. Recovery also accepts this state in 0.2.1 journals.
@@ -60,7 +60,7 @@ log and both libraries before cleaning up any leftover files.
 
 ## Installation
 
-Build from source using the [README](../README.md#build-from-source). Published releases provide these assets.
+Build from source using the [README](https://github.com/NasirA1991/steam-library-mover/blob/v0.3.0/README.md#build-from-source). Published releases provide these assets.
 
 - `Steam_Library_Mover-x86_64.AppImage` — portable artifact.
 - `steam-library-mover-*.pkg.tar.zst` — Arch Linux / CachyOS package.

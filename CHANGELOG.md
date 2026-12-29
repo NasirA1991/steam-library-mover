@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — 2026-12-28
+## 0.3.0 — 2026-12-29
 
 - The mover checks for source changes after verification and preserves changed files during cleanup.
 - Recovery tracks destination components created by each transfer, checks shared Proton paths
