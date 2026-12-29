@@ -2,6 +2,10 @@
 
 ## 0.3.0 — 2026-12-28
 
+- The mover checks for source changes after verification and preserves changed files during cleanup.
+- Recovery tracks destination components created by each transfer, checks shared Proton paths
+  and calculates space for outstanding copies. Planning rejects redirected game directories.
+- Opening the grid menu leaves the transfer selection unchanged.
 - Switch between the compact list and artwork grid. The window remembers the last view.
 - Search and library filters keep checked games in the transfer. The summary shows how many
   are hidden. The list header toggles visible games and Clear removes every check.

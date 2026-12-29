@@ -30,6 +30,14 @@ the mover created `steamapps/compatdata`. Recovery also accepts this state in 0.
 The dialog explains why resume is unavailable. Rollback scans run in the background. You can
 cancel those checks before rollback starts changing files.
 
+Recovery checks that destination components belong to this operation and that shared Proton
+prefixes still resolve to the recorded path. Older journals need a complete matching copy for
+any component already present. Resume checks space for outstanding writes on each drive.
+Planning rejects symlinked game directory parents such as `steamapps/common` before copying.
+
+If a save changes after verification, the mover checks the source again before commit and during
+cleanup. Inspect any preserved source files for newer saves before removing them.
+
 If the mover cannot record the cleanup phase after committing the destination, it keeps the
 source payload. If it cannot save completion, Recovery may still list the operation. Check the
 log and both libraries before cleaning up any leftover files.
