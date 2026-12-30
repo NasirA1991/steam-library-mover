@@ -15,6 +15,7 @@ private slots:
     void classify();
     void parseMountInfo();
     void longestPrefix();
+    void stackedMountsAreLazy();
     void loadHonorsEnvOverride();
 };
 
@@ -62,6 +63,22 @@ void MountInfoTest::parseMountInfo()
     }
     QVERIFY(foundGames);
     QVERIFY(foundHome);
+}
+
+void MountInfoTest::stackedMountsAreLazy()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray path = QFile::encodeName(temp.path());
+    const auto mounts = MountTable::parseMountInfo(
+        "29 37 8:1 / " + path + " rw - ext4 /dev/test rw\n"
+        "37 1 0:32 / " + path + " rw - autofs systemd rw\n");
+    QCOMPARE(mounts.size(), 1);
+    QCOMPARE(mounts.first().mountId, 29ULL);
+    QCOMPARE(mounts.first().totalBytes, 0ULL);
+    const auto selected = MountTable::fromMounts(mounts).forPath(temp.path());
+    QCOMPARE(selected.fsType, QStringLiteral("ext4"));
+    QVERIFY(selected.totalBytes > 0);
 }
 
 void MountInfoTest::longestPrefix()

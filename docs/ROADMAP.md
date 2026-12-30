@@ -4,7 +4,7 @@ Steam Library Mover is a public alpha project. The roadmap is a record of priori
 not a dated delivery schedule. Safety, data preservation and recoverability come before new
 convenience features.
 
-The **v0.3.0** development build is documented in the
+The **v0.3.1** development build is documented in the
 [release notes](RELEASE_NOTES.md) and [changelog](../CHANGELOG.md); this page describes what is
 being considered next and what the project deliberately does not do.
 

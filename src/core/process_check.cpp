@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -81,7 +82,8 @@ void setProcessInspectorForTesting(ProcessInspector inspector)
     g_testInspector = std::move(inspector);
 }
 
-ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &gameDirs)
+ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &gameDirs,
+                              const std::function<bool()> &cancel)
 {
     if (g_testInspector)
         return g_testInspector(prefixes, gameDirs);
@@ -110,6 +112,8 @@ ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &ga
     }();
 
     for (const QString &entry : entries) {
+        if (cancel && cancel())
+            break;
         bool pidOk = false;
         const qint64 pid = entry.toLongLong(&pidOk);
         if (!pidOk || pid <= 0 || pid == self || seenPids.contains(pid))
@@ -257,7 +261,8 @@ bool startSteam(InstallKind kind, QString *error)
     return true;
 }
 
-bool requestSteamShutdown(InstallKind kind, QString *error)
+bool requestSteamShutdown(InstallKind kind, QString *error,
+                          const std::function<bool()> &cancel)
 {
     QString program = nativeSteamProgram();
     QStringList arguments{QStringLiteral("-shutdown")};
@@ -270,6 +275,11 @@ bool requestSteamShutdown(InstallKind kind, QString *error)
         arguments = {QStringLiteral("run"), QStringLiteral("steam"), QStringLiteral("-shutdown")};
     }
 
+    if (cancel && cancel()) {
+        if (error)
+            *error = QStringLiteral("Steam shutdown request cancelled");
+        return false;
+    }
     QProcess process;
     process.setProgram(program);
     process.setArguments(arguments);
@@ -280,11 +290,22 @@ bool requestSteamShutdown(InstallKind kind, QString *error)
             *error = QStringLiteral("Cannot start '%1': %2").arg(program, process.errorString());
         return false;
     }
-    if (!process.waitForFinished(30000)) {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool interrupted = false;
+    while (process.state() != QProcess::NotRunning && elapsed.elapsed() < 30000) {
+        interrupted = cancel && cancel();
+        if (interrupted)
+            break;
+        if (process.waitForFinished(100) || process.error() != QProcess::Timedout)
+            break;
+    }
+    if (process.state() != QProcess::NotRunning) {
         process.kill();
         process.waitForFinished(2000);
         if (error)
-            *error = QStringLiteral("Steam shutdown command did not finish in time; quit Steam manually");
+            *error = interrupted ? QStringLiteral("Steam shutdown request cancelled")
+                                 : QStringLiteral("Steam shutdown command timed out. Quit Steam manually.");
         return false;
     }
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {

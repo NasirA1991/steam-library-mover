@@ -6,6 +6,10 @@
 #include <QContextMenuEvent>
 #include "gui/mainwindow.h"
 #include "core/scancache.h"
+#include "core/executor.h"
+#include "core/scanner.h"
+#include "core/planner.h"
+#include <QScopeGuard>
 
 #include "core/process_check.h"
 
@@ -29,7 +33,9 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSemaphore>
 #include <QSettings>
+#include <QThread>
 #include <QTableView>
 #include <QTableWidget>
 #include <QToolButton>
@@ -49,6 +55,7 @@ private:
 
 private slots:
     void initTestCase();
+    void closeDuringBackgroundWork();
     void startupAndSelection();
     void checkboxesDetailsAndTransferStrip();
     void gridAndFilteredSelection();
@@ -58,6 +65,8 @@ private slots:
     void duplicateDriveLabels();
     void dragDropTarget();
     void healthDialogOpens();
+    void recoverInterruptedMove_data();
+    void recoverInterruptedMove();
     void batchMoveFlow();
     void restoreDriveSortModeDoesNotCrash();
 };
@@ -75,6 +84,32 @@ void GuiTest::initTestCase()
     QCoreApplication::setOrganizationName(QStringLiteral("SteamLibraryMoverTests"));
     QCoreApplication::setApplicationName(QStringLiteral("tst_gui"));
     slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) { return slm::ProcessUsage{}; });
+}
+
+void GuiTest::closeDuringBackgroundWork()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+
+    QSemaphore release;
+    MainWindow window;
+    window.show();
+    // Simulate slow I/O that cannot return until after the close request.
+    auto *worker = QThread::create([&release] { release.tryAcquire(1, 3000); });
+    worker->setParent(&window);
+    worker->start();
+    const bool closedImmediately = window.close();
+    const bool interrupted = worker->isInterruptionRequested();
+    release.release();
+    QVERIFY(worker->wait(4000));
+    QVERIFY(!closedImmediately);
+    QVERIFY(interrupted);
+    QTRY_VERIFY(!window.isVisible());
 }
 
 void GuiTest::startupAndSelection()
@@ -523,6 +558,121 @@ void GuiTest::healthDialogOpens()
     QTRY_VERIFY_WITH_TIMEOUT(opened, 5000);
     watcher.stop();
     window.close();
+}
+
+void GuiTest::recoverInterruptedMove_data()
+{
+    QTest::addColumn<bool>("resume");
+    QTest::addColumn<bool>("closeDuringResume");
+    QTest::newRow("resume") << true << false;
+    QTest::newRow("rollback") << false << false;
+    QTest::newRow("close") << true << true;
+}
+
+void GuiTest::recoverInterruptedMove()
+{
+    QFETCH(bool, resume);
+    QFETCH(bool, closeDuringResume);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const auto root = testutil::makeFixtureSteam(temp);
+    const auto source = temp.filePath("libraryA/steamapps");
+    const auto dest = temp.filePath("libraryB");
+    // Exercise parallel copy and verification callbacks.
+    for (int i = 0; i < 6; ++i)
+        QVERIFY(testutil::writeFile(source + QStringLiteral("/common/Test Game/data%1").arg(i),
+                                    QByteArray(2 * 1024 * 1024, 'a' + i)));
+    qputenv("SLM_STEAM_ROOT", root.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath("cache").toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
+    // Hold the recovery worker in preflight until the GUI handles close.
+    QSemaphore entered, release;
+    auto *guiThread = QThread::currentThread();
+    slm::setProcessInspectorForTesting([&](const QStringList &, const QStringList &games) {
+        if (closeDuringResume && !games.isEmpty() && QThread::currentThread() != guiThread) {
+            entered.release();
+            release.tryAcquire(1, 3000);
+        }
+        return slm::ProcessUsage{};
+    });
+    const auto cleanup = qScopeGuard([] {
+        qunsetenv("SLM_MOUNTINFO_FILE");
+        slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+            return slm::ProcessUsage{};
+        });
+    });
+    MainWindow window;
+    window.show();
+    QTRY_VERIFY(!window.isScanning());
+
+    const auto mounts = slm::MountTable::load();
+    const auto scan = slm::scanSteam({root, slm::InstallKind::Native}, mounts);
+    const auto plan = slm::MovePlanner::plan(scan, 12345, dest, {}, mounts);
+    QVERIFY(!plan.hasBlocker());
+    slm::MoveExecutor executor;
+    const auto interrupted = executor.execute(plan, mounts, {}, [] { return true; });
+    QVERIFY2(interrupted.cancelled, qPrintable(interrupted.error));
+
+    const auto action = resume ? QStringLiteral("Resume selected") : QStringLiteral("Roll back selected");
+    bool invoked = false;
+    bool completed = false;
+    bool closeRequested = false;
+    QString failure;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer watcher;
+    connect(&watcher, &QTimer::timeout, &window, [&] {
+        if (entered.tryAcquire()) {
+            closeRequested = true;
+            window.close();
+            release.release();
+            return;
+        }
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        if (elapsed.elapsed() > 10000 || !failure.isEmpty()) {
+            dialog->reject();
+            return;
+        }
+        if (auto *box = qobject_cast<QMessageBox *>(dialog)) {
+            if (auto *yes = box->button(QMessageBox::Yes)) {
+                yes->click();
+                return;
+            }
+            completed = box->windowTitle() == (resume ? QStringLiteral("Resumed")
+                                                       : QStringLiteral("Rolled back"));
+            if (!completed)
+                failure = box->text();
+            box->accept();
+        } else if (!invoked && dialog->windowTitle() == QStringLiteral("Recovery")) {
+            for (auto *button : dialog->findChildren<QPushButton *>()) {
+                if (button->text() == action && button->isEnabled()) {
+                    invoked = true;
+                    QTimer::singleShot(0, button, &QPushButton::click);
+                    break;
+                }
+            }
+        }
+    });
+    watcher.start(10);
+    QVERIFY(QMetaObject::invokeMethod(&window, "showRecovery", Qt::DirectConnection));
+    watcher.stop();
+    QVERIFY(invoked);
+    if (closeDuringResume) {
+        QVERIFY(closeRequested);
+        QTRY_VERIFY(!window.isVisible());
+        QVERIFY(QFileInfo::exists(source + "/appmanifest_12345.acf"));
+        QVERIFY(!QFileInfo::exists(dest + "/steamapps/appmanifest_12345.acf"));
+        QCOMPARE(slm::MoveExecutor::unfinishedOperations().size(), 1);
+        return;
+    }
+    QVERIFY2(completed, qPrintable(failure));
+    QCOMPARE(QFileInfo::exists(dest + "/steamapps/appmanifest_12345.acf"), resume);
+    QCOMPARE(QFileInfo::exists(source + "/appmanifest_12345.acf"), !resume);
+    QVERIFY(slm::MoveExecutor::unfinishedOperations().isEmpty());
 }
 
 void GuiTest::batchMoveFlow()

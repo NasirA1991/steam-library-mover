@@ -12,6 +12,7 @@
 #include <QVector>
 
 #include <memory>
+#include <optional>
 
 class QAction;
 class QComboBox;
@@ -35,8 +36,9 @@ class SleepInhibitor;
 class ScanThread;
 class PlanThread;
 class MoveThread;
-class ArtworkProvider;
+class RecoveryThread;
 class SizeThread;
+class ArtworkProvider;
 
 class MainWindow : public QMainWindow
 {
@@ -86,6 +88,8 @@ private slots:
                       quint64 workshopBytes);
 
 private:
+    void stopWorkers();
+    void resetSizes();
     void buildUi();
     void applyCachedScan(const slm::SteamScan &scan);
     void populateRoots();
@@ -144,6 +148,11 @@ private:
     QToolBar *m_toolbar = nullptr;
     QWidget *m_libraryPane = nullptr;
     QAction *m_sidebarAction = nullptr;
+    bool m_closing = false;
+    bool m_closePrompt = false;
+    bool m_closeRetryPending = false;
+    std::optional<slm::MoveResult> m_deferredResult;
+    RecoveryThread *m_recoveryThread = nullptr;
     QTimer *m_statusTimer = nullptr;
     QThread *m_processThread = nullptr;
     QThread *m_shutdownThread = nullptr;
@@ -185,8 +194,9 @@ private:
         bool ready = false;
     };
     QHash<quint32, GameSizes> m_sizeCache;
-    QSet<quint32> m_sizePending;
-    QList<QPointer<SizeThread>> m_sizeThreads;
+    QPointer<SizeThread> m_sizeThread;
+    quint32 m_sizeAppId = 0;
+    quint64 m_scanGeneration = 0;
     bool m_scanInProgress = false;
     bool m_steamRunning = false;
     bool m_scanIsCached = false;

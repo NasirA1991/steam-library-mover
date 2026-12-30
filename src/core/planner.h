@@ -5,6 +5,7 @@
 #include "types.h"
 
 #include <QString>
+#include <functional>
 
 namespace slm {
 
@@ -16,7 +17,8 @@ public:
     static MovePlan plan(const SteamScan &scan, quint32 appId, const QString &destinationLibrary,
                          const MoveOptions &options, const MountTable &mounts,
                          QString *error = nullptr,
-                         const QMap<QString, quint64> &reservedBytes = {});
+                         const QMap<QString, quint64> &reservedBytes = {},
+                         const std::function<bool()> &cancel = {});
 
     static bool validateComponentPaths(const MovePlan &plan, QString *error);
     static bool revalidate(const MovePlan &plan, const MountTable &mounts, QString *error = nullptr);

@@ -33,7 +33,10 @@ protected:
         QString mountError;
         const slm::MountTable mounts = slm::MountTable::load(&mountError);
         QString error;
-        const slm::SteamScan scan = slm::scanSteam(m_root, mounts, &error);
+        const slm::SteamScan scan = slm::scanSteam(
+            m_root, mounts, &error, [this] { return isInterruptionRequested(); });
+        if (isInterruptionRequested())
+            return;
         if (error.isEmpty() && !mountError.isEmpty())
             error = mountError;
         emit scanReady(scan, error);
@@ -67,7 +70,10 @@ protected:
         const slm::MountTable mounts = slm::MountTable::fromMounts(m_scan.mounts);
         QString error;
         const slm::MovePlan plan = slm::MovePlanner::plan(
-            m_scan, m_appId, m_destination, m_options, mounts, &error, m_reserved);
+            m_scan, m_appId, m_destination, m_options, mounts, &error, m_reserved,
+            [this] { return isInterruptionRequested(); });
+        if (isInterruptionRequested())
+            return;
         emit planReady(plan, error);
     }
 
@@ -97,10 +103,11 @@ signals:
 protected:
     void run() override
     {
-        auto sizeOf = [](const QString &path) -> quint64 {
-            if (!QFileInfo::exists(path))
+        const auto cancel = [this] { return isInterruptionRequested(); };
+        auto sizeOf = [&cancel](const QString &path) -> quint64 {
+            if (cancel() || !QFileInfo::exists(path))
                 return 0;
-            const slm::FileTree tree = slm::FileTree::scan(path);
+            const slm::FileTree tree = slm::FileTree::scan(path, cancel);
             return tree.ok ? tree.uniqueBytes : 0;
         };
 
@@ -113,6 +120,8 @@ protected:
         const QString workshop = m_library.steamappsPath() + QStringLiteral("/workshop/content/")
             + QString::number(m_game.appId);
         quint64 workshopBytes = sizeOf(workshop);
+        if (cancel())
+            return;
         const QFileInfo workshopManifest(
             m_library.steamappsPath() + QStringLiteral("/workshop/appworkshop_%1.acf")
                                             .arg(m_game.appId));
@@ -124,6 +133,48 @@ protected:
 private:
     slm::Library m_library;
     slm::Game m_game;
+};
+
+class RecoveryThread : public QThread
+{
+    Q_OBJECT
+public:
+    enum class Action { Resume, Rollback };
+
+    RecoveryThread(Action action, QJsonObject journal, QObject *parent)
+        : QThread(parent), m_action(action), m_journal(std::move(journal))
+    {
+    }
+
+    void cancel() { m_cancelled.store(true, std::memory_order_relaxed); }
+    // Read only after wait() has joined the worker.
+    slm::MoveResult result() const { return m_result; }
+
+signals:
+    void progressChanged(slm::MoveProgress progress);
+
+protected:
+    void run() override
+    {
+        // The executor also calls this from parallel copy and verification threads.
+        const auto cancelled = [this] { return m_cancelled.load(std::memory_order_relaxed); };
+        if (m_action == Action::Rollback) {
+            m_result.ok = slm::MoveExecutor::rollbackOperation(m_journal, &m_result.error, cancelled);
+            return;
+        }
+        const auto mounts = slm::MountTable::load(&m_result.error);
+        if (!mounts.isValid())
+            return;
+        slm::MoveExecutor executor;
+        m_result = executor.resumeOperation(m_journal, mounts,
+            [this](const slm::MoveProgress &update) { emit progressChanged(update); }, cancelled);
+    }
+
+private:
+    Action m_action;
+    QJsonObject m_journal;
+    std::atomic_bool m_cancelled{false};
+    slm::MoveResult m_result;
 };
 
 class MoveThread : public QThread

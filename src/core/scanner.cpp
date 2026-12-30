@@ -132,7 +132,7 @@ struct RuntimeGuess
     QString detail;
 };
 
-RuntimeGuess guessRuntimeFromFiles(const QString &payload)
+RuntimeGuess guessRuntimeFromFiles(const QString &payload, const std::function<bool()> &cancel)
 {
     RuntimeGuess guess;
     if (payload.isEmpty() || !QFileInfo(payload).isDir())
@@ -148,7 +148,7 @@ RuntimeGuess guessRuntimeFromFiles(const QString &payload)
         const QFileInfoList entries =
             dir.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Name);
         for (const QFileInfo &info : entries) {
-            if (++inspected > 500)
+            if (++inspected > 500 || (cancel && cancel()))
                 return;
             const QString suffix = info.suffix().toLower();
             if (suffix == QStringLiteral("exe")) {
@@ -164,12 +164,12 @@ RuntimeGuess guessRuntimeFromFiles(const QString &payload)
             if (head == QByteArray("\x7f" "ELF", 4))
                 hasElf = true;
         }
-        if (depth <= 0)
+        if (depth <= 0 || (cancel && cancel()))
             return;
         const QFileInfoList subdirs =
             dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name);
         for (const QFileInfo &subdir : subdirs) {
-            if (++inspected > 500)
+            if (++inspected > 500 || (cancel && cancel()))
                 return;
             inspectDirectory(subdir.absoluteFilePath(), depth - 1);
         }
@@ -334,12 +334,20 @@ QVector<SteamRoot> detectSteamRoots(const QString &overridePath, QStringList *no
     return roots;
 }
 
-SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *error)
+SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *error,
+                    const std::function<bool()> &cancel)
 {
     SteamScan scan;
     scan.root = root;
     scan.mounts = mounts.mounts();
 
+    const auto cancelled = [error]() {
+        if (error)
+            *error = QStringLiteral("Library scan cancelled.");
+        return SteamScan{};
+    };
+    if (cancel && cancel())
+        return cancelled();
     LibraryLoadResult loaded = loadLibraries(root, mounts);
     if (!loaded.ok) {
         if (error)
@@ -371,11 +379,15 @@ SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *er
 
     QMap<quint32, int> appIdCounts;
     for (const Library &library : scan.libraries) {
+        if (cancel && cancel())
+            return cancelled();
         const QString steamapps = library.steamappsPath();
         QDir dir(steamapps);
         const QStringList manifests = dir.entryList({QStringLiteral("appmanifest_*.acf")}, QDir::Files,
                                                     QDir::Name);
         for (const QString &manifestName : manifests) {
+            if (cancel && cancel())
+                return cancelled();
             const QString manifestPath = joinPath(steamapps, manifestName);
             ManifestLoadResult manifestResult = loadAppManifest(manifestPath);
 
@@ -420,8 +432,10 @@ SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *er
                                                  QStringLiteral("common/") + manifest.installDir);
             const QString compatTool = compatTools.value(manifest.appId);
             const RuntimeGuess filesystemGuess =
-                isSafeInstallDirName(manifest.installDir) ? guessRuntimeFromFiles(payloadPath)
+                isSafeInstallDirName(manifest.installDir) ? guessRuntimeFromFiles(payloadPath, cancel)
                                                           : RuntimeGuess{};
+            if (cancel && cancel())
+                return cancelled();
             if (compatTool.contains(QStringLiteral("proton"), Qt::CaseInsensitive)) {
                 game.runtime = RuntimeKind::Proton;
                 game.protonVersion = prettyProtonName(compatTool);

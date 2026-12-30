@@ -86,9 +86,10 @@ void addUnsupportedTypes(MovePlan &plan, const FileTree &tree, ComponentKind kin
 
 void addTreeComponent(MovePlan &plan, const MountTable &mounts, ComponentKind kind,
                       const QString &source, const QString &destination, bool required,
-                      bool windowsDestination, bool fat32Destination, const QString &note = {})
+                      bool windowsDestination, bool fat32Destination,
+                      const std::function<bool()> &cancel)
 {
-    FileTree tree = FileTree::scan(source);
+    FileTree tree = FileTree::scan(source, cancel);
     if (!tree.ok) {
         addIssue(plan, Severity::Blocker, QStringLiteral("scan-failed"),
                  QStringLiteral("Cannot scan %1").arg(componentKindName(kind)), tree.error);
@@ -111,7 +112,6 @@ void addTreeComponent(MovePlan &plan, const MountTable &mounts, ComponentKind ki
     component.destination = destination;
     component.bytes = tree.uniqueBytes;
     component.required = required;
-    component.note = note;
     plan.components.append(component);
     addBytesForMount(plan, mounts, destination, component.bytes);
 }
@@ -222,7 +222,8 @@ bool hasWindowsFilesystemWarning(const MovePlan &plan)
 
 MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &destinationLibrary,
                            const MoveOptions &options, const MountTable &mounts, QString *error,
-                           const QMap<QString, quint64> &reservedBytes)
+                           const QMap<QString, quint64> &reservedBytes,
+                           const std::function<bool()> &cancel)
 {
     MovePlan plan;
     plan.options = options;
@@ -383,7 +384,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
     const QString destGame = joinPath(joinPath(dest->steamappsPath(), QStringLiteral("common")),
                                       game->installDir);
 
-    FileTree gameTree = FileTree::scan(sourceGame);
+    FileTree gameTree = FileTree::scan(sourceGame, cancel);
     if (!gameTree.ok) {
         addIssue(plan, Severity::Blocker, QStringLiteral("scan-game-failed"),
                  QStringLiteral("Cannot scan the game directory for %1").arg(game->name), gameTree.error);
@@ -497,7 +498,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
                                 "the mover will not overwrite or merge Proton prefixes.")
                      .arg(resolvedSourcePrefix, resolvedDestPrefix));
     } else if (sourcePrefixExists) {
-        FileTree prefixTree = FileTree::scan(resolvedSourcePrefix);
+        FileTree prefixTree = FileTree::scan(resolvedSourcePrefix, cancel);
         if (!prefixTree.ok) {
             addIssue(plan, Severity::Blocker, QStringLiteral("scan-prefix-failed"),
                      QStringLiteral("Cannot scan the Proton prefix for %1").arg(game->name), prefixTree.error);
@@ -553,7 +554,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
             } else {
                 addTreeComponent(plan, mounts, ComponentKind::ShaderCache, shaderSource, shaderDest,
                                  false, dest->mount.isWindowsCompatible(),
-                                 dest->mount.fsClass == FsClass::Fat32);
+                                 dest->mount.fsClass == FsClass::Fat32, cancel);
             }
         }
     } else if (pathExistsNoFollow(joinPath(joinPath(source->steamappsPath(),
@@ -574,7 +575,7 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
         if (pathExistsNoFollow(workshopSource)) {
             addTreeComponent(plan, mounts, ComponentKind::WorkshopContent, workshopSource,
                              workshopDest, false, dest->mount.isWindowsCompatible(),
-                             dest->mount.fsClass == FsClass::Fat32);
+                             dest->mount.fsClass == FsClass::Fat32, cancel);
         }
         const QString workshopManifestSource =
             joinPath(joinPath(source->steamappsPath(), QStringLiteral("workshop")),

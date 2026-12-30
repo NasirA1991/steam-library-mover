@@ -73,10 +73,18 @@ because each move updates the library database.
 
 The Steam banner polls process state asynchronously so the window does not block. Review and quit
 actions use the cached result, while the planner and executor always re-check processes on their
-worker threads. Recovery resume is run synchronously from the Recovery dialog with a modal progress
-dialog; Library Health scanning/quarantine and the NTFS Doctor also run on the GUI thread, so those
-actions can temporarily block the interface on large libraries. Normal scan, plan and move work does
-not block the GUI event loop. Sleep inhibition uses short-timeout blocking D-Bus calls, so a hung
+worker threads. Recovery runs Resume and Rollback on a tracked worker with an atomic cancellation
+flag. Copy and verification threads send progress to the dialog through queued Qt signals.
+Library Health scanning, quarantine and the NTFS Doctor run on the GUI thread, so those
+actions can temporarily block the interface on large libraries.
+
+Mount parsing reads metadata only. Path lookups probe the selected filesystem for capacity and device
+information. The details panel runs one size scan at a time and discards results from earlier library
+scans. Closing interrupts background work and stops artwork requests. The GUI continues processing
+events while workers finish, including any move that has reached its metadata commit. A blocked system
+call on a library drive can still delay exit.
+
+Sleep inhibition uses short-timeout blocking D-Bus calls, so a hung
 system bus can delay a move's start or finish by up to a few seconds.
 
 A small `ArtworkProvider` fills missing box art asynchronously from Steam's public static CDN after
