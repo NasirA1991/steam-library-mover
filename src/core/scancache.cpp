@@ -47,6 +47,7 @@ QJsonObject mountToJson(const MountInfo &mount)
     object.insert(QStringLiteral("fsType"), mount.fsType);
     object.insert(QStringLiteral("source"), mount.source);
     object.insert(QStringLiteral("options"), QJsonArray::fromStringList(mount.options));
+    object.insert(QStringLiteral("needsProbe"), mount.needsProbe);
     object.insert(QStringLiteral("mountId"), static_cast<double>(mount.mountId));
     object.insert(QStringLiteral("totalBytes"), static_cast<double>(mount.totalBytes));
     object.insert(QStringLiteral("freeBytes"), static_cast<double>(mount.freeBytes));
@@ -64,6 +65,7 @@ MountInfo mountFromJson(const QJsonObject &object)
     mount.source = object.value(QStringLiteral("source")).toString();
     for (const QJsonValue &option : object.value(QStringLiteral("options")).toArray())
         mount.options.append(option.toString());
+    mount.needsProbe = object.value(QStringLiteral("needsProbe")).toBool();
     mount.mountId = static_cast<quint64>(object.value(QStringLiteral("mountId")).toDouble());
     mount.totalBytes = static_cast<quint64>(object.value(QStringLiteral("totalBytes")).toDouble());
     mount.freeBytes = static_cast<quint64>(object.value(QStringLiteral("freeBytes")).toDouble());

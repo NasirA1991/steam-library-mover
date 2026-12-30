@@ -728,7 +728,7 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
     ensureHashInitialized();
     if (sourceHashes)
         sourceHashes->clear();
-    FileTree tree = FileTree::scan(source);
+    FileTree tree = FileTree::scan(source, cancelled);
     std::vector<char> copyBuffer;
     if (!tree.ok) {
         if (error)

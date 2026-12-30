@@ -84,6 +84,21 @@
 
 namespace {
 
+void reportShutdownResult(const slm::MoveResult &result)
+{
+    if (result.cancelled || (result.ok && result.cleanupErrors.isEmpty()
+                             && result.backupPaths.isEmpty() && result.error.isEmpty()))
+        return;
+    QStringList details = result.cleanupErrors + result.backupPaths;
+    if (!result.error.isEmpty())
+        details.prepend(result.error);
+    if (!result.logPath.isEmpty())
+        details.append(result.logPath);
+    const QString message = details.join(QLatin1Char('\n'));
+    qWarning().noquote() << message;
+    ui::sendDesktopNotification(QStringLiteral("Steam Library Mover"), message);
+}
+
 void setMutedLabel(QLabel *label)
 {
     QPalette palette = label->palette();
@@ -181,30 +196,23 @@ MainWindow::~MainWindow()
     // QApplication can destroy the window without a closeEvent (for example on
     // session logout or app.quit()). Never let a QThread child be destroyed
     // while it is still running.
-    if (m_statusTimer)
-        m_statusTimer->stop();
-    if (m_processThread) {
-        m_processThread->wait();
-        delete m_processThread;
-        m_processThread = nullptr;
-    }
-    if (m_shutdownThread) {
-        m_shutdownThread->wait();
-        delete m_shutdownThread;
-        m_shutdownThread = nullptr;
-    }
-    if (m_moveThread) {
+    stopWorkers();
+    for (auto *worker : findChildren<QThread *>(QString(), Qt::FindDirectChildrenOnly))
+        worker->wait();
+}
+
+void MainWindow::stopWorkers()
+{
+    m_closing = true;
+    m_statusTimer->stop();
+    m_artwork->setEnabled(false);
+    if (m_recoveryThread)
+        m_recoveryThread->cancel();
+    if (m_moveThread && !m_commitStarted)
         m_moveThread->cancel();
-        m_moveThread->wait();
-    }
-    if (m_scanThread)
-        m_scanThread->wait();
-    if (m_planThread)
-        m_planThread->wait();
-    for (const QPointer<SizeThread> &thread : m_sizeThreads) {
-        if (thread)
-            thread->wait();
-    }
+    // Signal all scans before waiting for any one of them.
+    for (auto *worker : findChildren<QThread *>(QString(), Qt::FindDirectChildrenOnly))
+        worker->requestInterruption();
 }
 
 void MainWindow::buildUi()
@@ -759,6 +767,8 @@ void MainWindow::populateRoots()
 
 void MainWindow::rescan()
 {
+    if (m_closing)
+        return;
     if (m_moveThread || m_moveProgress) {
         statusBar()->showMessage(QStringLiteral("Cannot rescan while a move queue is running."));
         return;
@@ -777,7 +787,7 @@ void MainWindow::rescan()
 
 void MainWindow::startScan()
 {
-    if (m_roots.isEmpty() || m_scanInProgress)
+    if (m_closing || m_roots.isEmpty() || m_scanInProgress)
         return;
     const int index = qBound(0, m_rootCombo->currentIndex(), m_roots.size() - 1);
     const slm::SteamRoot root = m_roots.at(index);
@@ -787,6 +797,7 @@ void MainWindow::startScan()
         if (slm::ScanCache::load(root, &cached, &cacheError)) {
             applyCachedScan(cached);
         } else if (m_scan.root.path != root.path) {
+            resetSizes();
             m_scan = slm::SteamScan{};
             m_model->setScan(m_scan);
             populateLibraries();
@@ -820,13 +831,20 @@ void MainWindow::startScan()
     thread->start();
 }
 
+void MainWindow::resetSizes()
+{
+    ++m_scanGeneration;
+    m_sizeCache.clear();
+    if (m_sizeThread)
+        m_sizeThread->requestInterruption();
+}
+
 void MainWindow::applyCachedScan(const slm::SteamScan &scan)
 {
     m_scan = scan;
     m_mounts = slm::MountTable::fromMounts(scan.mounts);
     m_scanIsCached = true;
-    m_sizeCache.clear();
-    m_sizePending.clear();
+    resetSizes();
     distinguishLibraries(m_scan);
     m_model->setScan(m_scan);
     m_libraryFilter.clear();
@@ -838,6 +856,8 @@ void MainWindow::applyCachedScan(const slm::SteamScan &scan)
 
 void MainWindow::onScanReady(const slm::SteamScan &scan, const QString &error)
 {
+    if (m_closing)
+        return;
     if (!error.isEmpty()) {
         QMessageBox::critical(this, QStringLiteral("Scan failed"), error);
         m_headingSubtitle->setText(QStringLiteral("Scan failed"));
@@ -851,8 +871,7 @@ void MainWindow::onScanReady(const slm::SteamScan &scan, const QString &error)
     if (!slm::ScanCache::save(scan, &cacheError)) {
         // Cache is a startup convenience only; failure is not fatal.
     }
-    m_sizeCache.clear();
-    m_sizePending.clear();
+    resetSizes();
     distinguishLibraries(m_scan);
     m_model->setScan(m_scan);
     m_libraryFilter.clear();
@@ -1125,26 +1144,26 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
             [prefix]() { QDesktopServices::openUrl(QUrl::fromLocalFile(prefix)); });
 
     QAction *openManifest = menu.addAction(QStringLiteral("Open manifest folder"));
-    connect(openManifest, &QAction::triggered, this, [game]() {
-        QDesktopServices::openUrl(
-            QUrl::fromLocalFile(QFileInfo(game->manifestPath).absolutePath()));
+    const QString manifestDir = QFileInfo(game->manifestPath).absolutePath();
+    connect(openManifest, &QAction::triggered, this, [manifestDir]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(manifestDir));
     });
     menu.addSeparator();
-    QAction *copyAppId = menu.addAction(QStringLiteral("Copy appid %1").arg(game->appId));
-    connect(copyAppId, &QAction::triggered, this, [game]() {
-        QApplication::clipboard()->setText(QString::number(game->appId));
+    QAction *copyAppId = menu.addAction(QStringLiteral("Copy appid %1").arg(clickedAppId));
+    connect(copyAppId, &QAction::triggered, this, [clickedAppId]() {
+        QApplication::clipboard()->setText(QString::number(clickedAppId));
     });
     QAction *steamDb = menu.addAction(QStringLiteral("Open on SteamDB"));
-    connect(steamDb, &QAction::triggered, this, [game]() {
+    connect(steamDb, &QAction::triggered, this, [clickedAppId]() {
         QDesktopServices::openUrl(
-            QUrl(QStringLiteral("https://steamdb.info/app/%1/").arg(game->appId)));
+            QUrl(QStringLiteral("https://steamdb.info/app/%1/").arg(clickedAppId)));
     });
     if (game->category == slm::GameCategory::Game
         && game->runtime != slm::RuntimeKind::Native) {
         QAction *protonDb = menu.addAction(QStringLiteral("Open on ProtonDB"));
-        connect(protonDb, &QAction::triggered, this, [game]() {
+        connect(protonDb, &QAction::triggered, this, [clickedAppId]() {
             QDesktopServices::openUrl(
-                QUrl(QStringLiteral("https://www.protondb.com/app/%1").arg(game->appId)));
+                QUrl(QStringLiteral("https://www.protondb.com/app/%1").arg(clickedAppId)));
         });
     }
     menu.exec(view->viewport()->mapToGlobal(pos));
@@ -1473,15 +1492,25 @@ void MainWindow::updateDetails()
                                "workshop: calculating…</span><br>")
                     .arg(game->sizeOnDisk == 0 ? QStringLiteral("unknown")
                                                : slm::formatBytes(game->sizeOnDisk), muted);
-        if (library && !m_sizePending.contains(game->appId)
-            && !m_sizeCache.contains(game->appId)) {
-            m_sizePending.insert(game->appId);
+        // Only the current selection needs a size scan. Coalesce rapid changes
+        // by consulting the latest selection again when the old worker exits.
+        if (m_sizeThread && m_sizeAppId != game->appId)
+            m_sizeThread->requestInterruption();
+        if (!m_closing && library && !m_sizeThread) {
             auto *thread = new SizeThread(*library, *game, this);
-            m_sizeThreads.append(thread);
-            connect(thread, &SizeThread::sizesReady, this, &MainWindow::onSizesReady);
-            connect(thread, &QThread::finished, this, [this, thread]() {
-                m_sizeThreads.removeAll(QPointer<SizeThread>(thread));
+            m_sizeThread = thread;
+            m_sizeAppId = game->appId;
+            connect(thread, &SizeThread::sizesReady, this,
+                    [this, generation = m_scanGeneration](quint32 id, quint64 prefix,
+                                                          quint64 shader, quint64 workshop) {
+                if (generation == m_scanGeneration)
+                    onSizesReady(id, prefix, shader, workshop);
+            });
+            connect(thread, &QThread::finished, this, [this, thread] {
+                m_sizeThread = nullptr;
                 thread->deleteLater();
+                if (!m_closing)
+                    updateDetails();
             });
             thread->start();
         }
@@ -1665,34 +1694,33 @@ void MainWindow::updateSummary()
 
 void MainWindow::updateSteamBanner()
 {
+    if (m_closing)
+        return;
     if (m_scanInProgress || !m_scanThread.isNull() || m_processThread)
         return;
 
     // Scanning /proc can be slow on a busy desktop. Keep it off the GUI thread
     // and skip a poll if the previous one is still running.
-    QPointer<MainWindow> self(this);
-    auto *thread = QThread::create([self]() {
-        if (!self)
-            return;
-        const slm::ProcessUsage usage = slm::inspectProcesses({}, {});
-        if (!self)
-            return;
-        QMetaObject::invokeMethod(self, [self, usage]() {
-            if (self)
-                self->applySteamStatus(usage.steamRunning);
-        }, Qt::QueuedConnection);
+    auto running = std::make_shared<bool>(false);
+    auto *thread = QThread::create([running]() {
+        *running = slm::inspectProcesses({}, {}, [] {
+            return QThread::currentThread()->isInterruptionRequested();
+        }).steamRunning;
     });
+    thread->setParent(this);
     m_processThread = thread;
-    connect(thread, &QThread::finished, this, [this, thread]() {
-        if (m_processThread == thread)
-            m_processThread = nullptr;
+    connect(thread, &QThread::finished, this, [this, thread, running]() {
+        m_processThread = nullptr;
         thread->deleteLater();
+        applySteamStatus(*running);
     });
     thread->start();
 }
 
 void MainWindow::applySteamStatus(bool running)
 {
+    if (m_closing)
+        return;
     m_steamRunning = running;
     m_quitSteamAction->setVisible(running);
     if (running) {
@@ -1816,16 +1844,14 @@ void MainWindow::onArtworkReady(quint32 appId, const QString &path)
 void MainWindow::onSizesReady(quint32 appId, quint64 prefixBytes, quint64 shaderBytes,
                               quint64 workshopBytes)
 {
+    if (m_closing)
+        return;
     GameSizes sizes;
     sizes.prefix = prefixBytes;
     sizes.shader = shaderBytes;
     sizes.workshop = workshopBytes;
     sizes.ready = true;
     m_sizeCache.insert(appId, sizes);
-    m_sizePending.remove(appId);
-    const slm::Game *game = selectedGame();
-    if (game && game->appId == appId)
-        updateDetails();
 }
 
 slm::MoveOptions MainWindow::optionsFromSettings() const
@@ -1841,7 +1867,8 @@ slm::MoveOptions MainWindow::optionsFromSettings() const
 
 void MainWindow::reviewMove()
 {
-    if (m_scanThread || m_planThread || m_moveThread || m_planProgress || m_moveProgress)
+    if (m_closing || m_recoveryThread || m_scanThread || m_planThread || m_moveThread
+        || m_planProgress || m_moveProgress)
         return;
     if (m_scanIsCached) {
         QMessageBox::information(this, QStringLiteral("Refreshing library"),
@@ -1894,6 +1921,8 @@ void MainWindow::reviewMove()
 
 void MainWindow::planNextGame()
 {
+    if (m_closing)
+        return;
     if (m_planIndex >= m_planAppIds.size()) {
         if (m_planProgress) {
             m_planProgress->close();
@@ -1925,6 +1954,8 @@ void MainWindow::planNextGame()
         m_planProgress->setValue(m_planIndex);
     }
 
+    if (m_closing) // Modal progress updates can process a close event.
+        return;
     auto *thread = new PlanThread(m_scan, appId, m_batchDestination, m_batchOptions,
                                   m_batchReserved, this);
     m_planThread = thread;
@@ -1939,6 +1970,8 @@ void MainWindow::planNextGame()
 
 void MainWindow::onPlanReady(const slm::MovePlan &plan, const QString &error)
 {
+    if (m_closing)
+        return;
     if (!error.isEmpty()) {
         if (m_planProgress) {
             m_planProgress->close();
@@ -2001,7 +2034,7 @@ void MainWindow::showBatchReview()
 
 void MainWindow::startMoveQueue(const QVector<slm::MovePlan> &plans)
 {
-    if (plans.isEmpty())
+    if (m_closing || plans.isEmpty())
         return;
     m_batchPlans = plans;
     m_queueTotalBytes = 0;
@@ -2036,7 +2069,7 @@ void MainWindow::startMoveQueue(const QVector<slm::MovePlan> &plans)
 
 void MainWindow::startNextMove()
 {
-    if (m_queueFinished || m_moveThread)
+    if (m_closing || m_queueFinished || m_moveThread)
         return;
     if (m_queueCancelled || m_moveIndex >= m_batchPlans.size()) {
         finishMoveQueue(m_queueCancelled ? QStringLiteral("Queue cancelled")
@@ -2132,6 +2165,16 @@ void MainWindow::onMoveProgress(const slm::MoveProgress &progress)
 
 void MainWindow::onMoveFinished(const slm::MoveResult &result)
 {
+    // A modal close prompt processes events. Do not advance the batch until
+    // the user has decided whether to leave.
+    if (m_closePrompt) {
+        m_deferredResult = result;
+        return;
+    }
+    if (m_closing) {
+        reportShutdownResult(result);
+        return;
+    }
     m_batchResults.append(result);
     m_moveThread = nullptr;
     ++m_moveIndex;
@@ -2314,7 +2357,7 @@ void MainWindow::quitSteam()
         != QMessageBox::Yes) {
         return;
     }
-    if (m_shutdownThread)
+    if (m_closing || m_shutdownThread)
         return;
 
     auto *progress = new QProgressDialog(QStringLiteral("Asking Steam to shut down…"), QString(),
@@ -2330,16 +2373,19 @@ void MainWindow::quitSteam()
     auto result = std::make_shared<QPair<bool, QString>>();
     auto *thread = QThread::create([kind, result]() {
         QString error;
-        result->first = slm::requestSteamShutdown(kind, &error);
+        result->first = slm::requestSteamShutdown(kind, &error, [] {
+            return QThread::currentThread()->isInterruptionRequested();
+        });
         result->second = error;
     });
+    thread->setParent(this);
     m_shutdownThread = thread;
     connect(thread, &QThread::finished, this, [this, thread, result, progress]() {
         if (m_shutdownThread == thread)
             m_shutdownThread = nullptr;
         progress->close();
         progress->deleteLater();
-        if (!result->first)
+        if (!m_closing && !result->first)
             QMessageBox::warning(this, QStringLiteral("Could not quit Steam"), result->second);
         updateSteamBanner();
         thread->deleteLater();
@@ -2748,6 +2794,8 @@ void MainWindow::showDoctor()
 
 void MainWindow::showRecovery()
 {
+    if (m_closing || m_recoveryThread)
+        return;
     if (m_moveThread || m_moveProgress) {
         QMessageBox::information(this, QStringLiteral("Move in progress"),
                                  QStringLiteral("Finish or cancel the current queue before opening Recovery."));
@@ -2867,6 +2915,47 @@ void MainWindow::showRecovery()
         }
         dialog.accept();
     });
+    const auto runRecovery = [&](RecoveryThread::Action action, const QJsonObject &operation) {
+        const bool resuming = action == RecoveryThread::Action::Resume;
+        QProgressDialog progress(resuming ? QStringLiteral("Resuming operation…")
+                                          : QStringLiteral("Checking source files and rolling back…"),
+                                 resuming ? QStringLiteral("Cancel") : QStringLiteral("Cancel checks"),
+                                 0, resuming ? 100 : 0, &dialog);
+        progress.setWindowModality(Qt::WindowModal);
+        progress.setAutoClose(false);
+        progress.setAutoReset(false);
+        RecoveryThread worker(action, operation, this);
+        m_recoveryThread = &worker;
+        QEventLoop loop;
+        connect(&worker, &RecoveryThread::progressChanged, &progress,
+                [&progress](const slm::MoveProgress &update) {
+            if (progress.wasCanceled())
+                return;
+            if (update.phase == slm::Phase::WritingManifest)
+                progress.setCancelButton(nullptr);
+            progress.setLabelText(update.message.isEmpty() ? slm::phaseName(update.phase)
+                                                           : update.message);
+            if (update.bytesTotal > 0)
+                progress.setValue(static_cast<int>(qMin<quint64>(
+                    100, update.bytesDone * 100 / update.bytesTotal)));
+        }, Qt::QueuedConnection);
+        connect(&progress, &QProgressDialog::canceled, &worker, &RecoveryThread::cancel);
+        connect(&worker, &QThread::finished, &loop, &QEventLoop::quit, Qt::QueuedConnection);
+        buttons->setEnabled(false);
+        table->setEnabled(false);
+        progress.show();
+        worker.start();
+        loop.exec();
+        // Application shutdown can unwind the loop before finished arrives.
+        if (worker.isRunning())
+            worker.cancel();
+        worker.wait();
+        m_recoveryThread = nullptr;
+        progress.close();
+        table->setEnabled(true);
+        buttons->setEnabled(true);
+        return worker.result();
+    };
     connect(resume, &QPushButton::clicked, &dialog, [&]() {
         const QJsonObject operation = selectedOperation();
         if (operation.isEmpty()) {
@@ -2885,40 +2974,14 @@ void MainWindow::showRecovery()
                                                  "copied again. The source remains untouched until commit."))
             != QMessageBox::Yes)
             return;
-        QString error;
-        const slm::MountTable mounts = slm::MountTable::load(&error);
-        if (!mounts.isValid()) {
-            QMessageBox::critical(&dialog, QStringLiteral("Cannot resume"), error);
+        if (m_closing)
+            return;
+        const auto result = runRecovery(RecoveryThread::Action::Resume, operation);
+        if (m_closing) {
+            reportShutdownResult(result);
+            dialog.reject();
             return;
         }
-        QProgressDialog progress(QStringLiteral("Resuming operation…"), QStringLiteral("Cancel"),
-                                 0, 100, &dialog);
-        progress.setWindowModality(Qt::WindowModal);
-        progress.setAutoClose(false);
-        progress.setAutoReset(false);
-        progress.setMinimumDuration(0);
-        progress.setValue(0);
-        // The resume runs synchronously here; keep the recovery dialog's action
-        // buttons disabled so a second Resume/Roll back/Forget click cannot
-        // re-enter the executor on the same journal and paths mid-copy. The
-        // progress dialog is window-modal and its Cancel button must keep
-        // working, so do not suppress user input while pumping events.
-        buttons->setEnabled(false);
-        slm::MoveExecutor executor;
-        const slm::MoveResult result = executor.resumeOperation(
-            operation, mounts,
-            [&](const slm::MoveProgress &update) {
-                if (update.bytesTotal > 0)
-                    progress.setValue(static_cast<int>(qMin<quint64>(
-                        100, update.bytesDone * 100 / update.bytesTotal)));
-                progress.setLabelText(update.message.isEmpty()
-                                          ? slm::phaseName(update.phase)
-                                          : update.message);
-                QCoreApplication::processEvents();
-            },
-            [&]() { return progress.wasCanceled(); });
-        progress.close();
-        buttons->setEnabled(true);
         if (!result.ok) {
             QMessageBox::critical(&dialog, result.cancelled ? QStringLiteral("Resume cancelled")
                                                             : QStringLiteral("Resume failed"),
@@ -2946,32 +3009,16 @@ void MainWindow::showRecovery()
             != QMessageBox::Yes)
             return;
         const auto operation = operations.at(row);
-        QString error;
-        bool restored = false;
-        QProgressDialog progress(QStringLiteral("Checking source files and rolling back…"),
-                                 QStringLiteral("Cancel checks"), 0, 0, &dialog);
-        progress.setWindowModality(Qt::WindowModal);
-        // Keep the dialog and result storage alive through cancellation and shutdown.
-        QEventLoop loop;
-        auto *worker = QThread::create([&]() {
-            restored = slm::MoveExecutor::rollbackOperation(operation, &error, [] {
-                return QThread::currentThread()->isInterruptionRequested();
-            });
-        });
-        connect(&progress, &QProgressDialog::canceled, worker, &QThread::requestInterruption);
-        connect(worker, &QThread::finished, &loop, &QEventLoop::quit);
-        buttons->setEnabled(false);
-        table->setEnabled(false);
-        worker->start();
-        progress.show();
-        loop.exec();
-        worker->wait();
-        delete worker;
-        progress.close();
-        table->setEnabled(true);
-        buttons->setEnabled(true);
-        if (!restored) {
-            recoveryStatus->setText(error + QStringLiteral(
+        if (m_closing)
+            return;
+        const auto result = runRecovery(RecoveryThread::Action::Rollback, operation);
+        if (m_closing) {
+            reportShutdownResult(result);
+            dialog.reject();
+            return;
+        }
+        if (!result.ok) {
+            recoveryStatus->setText(result.error + QStringLiteral(
                 "\nKeep both copies and the journal. Use View log and Open folder to inspect the "
                 "operation. Check which library has the game manifest before manual cleanup."));
             return;
@@ -3110,38 +3157,61 @@ void MainWindow::showAbout()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if (m_moveThread) {
-        if (m_commitStarted) {
-            if (QMessageBox::question(this, QStringLiteral("Commit in progress"),
-                                      QStringLiteral("The final commit to Steam's library database has "
-                                                     "started. Cancelling is no longer possible; closing "
-                                                     "will wait for the current game to finish. Close now?"))
-                != QMessageBox::Yes) {
+    if (m_closePrompt) {
+        event->ignore();
+        return;
+    }
+    if (!m_closing) {
+        if (m_moveThread) {
+            const QString title = m_commitStarted ? QStringLiteral("Commit in progress")
+                                                  : QStringLiteral("Move in progress");
+            const QString message = m_commitStarted
+                ? QStringLiteral("The final commit to Steam's library database has started. "
+                                 "Closing will wait for the current game to finish. Close now?")
+                : QStringLiteral("A move is running. Cancel it and close? The source data "
+                                 "will not be removed, but a partial destination copy may remain.");
+            m_closePrompt = true;
+            const auto answer = QMessageBox::question(this, title, message);
+            m_closePrompt = false;
+            if (answer != QMessageBox::Yes) {
                 event->ignore();
+                if (m_deferredResult) {
+                    const auto result = *m_deferredResult;
+                    m_deferredResult.reset();
+                    onMoveFinished(result);
+                }
                 return;
             }
-            m_moveThread->wait();
-        } else {
-            if (QMessageBox::question(this, QStringLiteral("Move in progress"),
-                                      QStringLiteral("A move is running. Cancel it and close? The source data "
-                                                     "will not be removed, but a partial destination copy may "
-                                                     "remain."))
-                != QMessageBox::Yes) {
-                event->ignore();
-                return;
-            }
-            m_moveThread->cancel();
-            m_moveThread->wait();
         }
+        stopWorkers();
+        if (m_deferredResult)
+            reportShutdownResult(*m_deferredResult);
+        if (m_planProgress)
+            m_planProgress->hide();
     }
-    if (m_scanThread)
-        m_scanThread->wait();
-    if (m_planThread)
-        m_planThread->wait();
-    for (const QPointer<SizeThread> &thread : m_sizeThreads) {
-        if (thread)
-            thread->wait();
+
+    // A filesystem call or a commit may still be in progress. Keep Qt processing
+    // events until it is safe to destroy the window and its worker children.
+    bool pending = m_moveThread || m_recoveryThread;
+    for (auto *worker : findChildren<QThread *>(QString(), Qt::FindDirectChildrenOnly))
+        pending = pending || worker->isRunning();
+    // Ignoring a session close for a background scan can veto desktop logout.
+    // The destructor still joins the interrupted workers on session exit.
+    if (pending && !(qApp->isSavingSession() && !m_moveThread && !m_recoveryThread)) {
+        event->ignore();
+        setEnabled(false);
+        m_headingSubtitle->setText(QStringLiteral("Closing safely…"));
+        if (!m_closeRetryPending) {
+            m_closeRetryPending = true;
+            QTimer::singleShot(50, this, [this] {
+                m_closeRetryPending = false;
+                close();
+            });
+        }
+        return;
     }
+    if (m_moveProgress)
+        m_moveProgress->finish();
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_splitter->saveState());

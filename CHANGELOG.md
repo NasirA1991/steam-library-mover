@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 — 2026-12-30
+
+### Stability hotfix
+
+- Closing SLM stops background scans and artwork downloads. If a move has started updating Steam’s database, SLM waits for that game to finish.
+- SLM checks drive capacity only for paths it needs. An unrelated slow mount no longer holds up a library scan or shutdown.
+- Recovery runs Resume and Rollback in the background so the dialog stays responsive during copying and verification.
+- Selecting games quickly now runs one size calculation at a time. Results from an earlier library scan are discarded.
+- Fixed a potential crash when using a game’s context menu while the library refreshes.
+
 ## 0.3.0 — 2026-12-29
 
 ### Pick games in a grid or a list

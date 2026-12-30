@@ -83,6 +83,7 @@ struct MountInfo
     dev_t device = 0;
     bool readOnly = false;
     FsClass fsClass = FsClass::Other;
+    bool needsProbe = false; // Parsed mount metadata, without live capacity/device data.
 
     bool hasOption(const QString &name) const;
     bool isWindowsCompatible() const;

@@ -16,6 +16,7 @@ class LibraryTest : public QObject
 private slots:
     void loadLibrariesAndEdit();
     void compatDataLink();
+    void cancelledScanDiscardsResults();
 };
 
 void LibraryTest::loadLibrariesAndEdit()
@@ -66,6 +67,20 @@ void LibraryTest::loadLibrariesAndEdit()
     }
     QVERIFY(!sourceHas);
     QVERIFY(destHas);
+}
+
+void LibraryTest::cancelledScanDiscardsResults()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const SteamRoot root{testutil::makeFixtureSteam(temp), InstallKind::Native};
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    int checks = 0;
+    const auto scan = scanSteam(root, mounts, &error, [&checks] { return ++checks >= 2; });
+    QVERIFY(error.contains(QStringLiteral("cancelled")));
+    QVERIFY(scan.libraries.isEmpty());
+    QVERIFY(scan.games.isEmpty());
 }
 
 void LibraryTest::compatDataLink()

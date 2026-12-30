@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QStringList>
+#include <QSet>
 
 #include <algorithm>
 
@@ -69,15 +70,27 @@ MountInfo MountTable::makeMount(const QString &mountPoint, const QString &fsType
     info.fsClass = classifyFilesystem(fsType);
     info.readOnly = options.contains(QStringLiteral("ro"), Qt::CaseInsensitive);
 
-    const QByteArray encoded = QFile::encodeName(mountPoint);
+    info.needsProbe = true;
+    return info;
+}
+
+// Parsing the namespace must never trigger an automount or wait on an
+// unrelated filesystem. Only query the mount selected for a requested path.
+static MountInfo probeMount(MountInfo info)
+{
+    if (!info.needsProbe)
+        return info;
+    info.needsProbe = false;
+    const QByteArray encoded = QFile::encodeName(info.mountPoint);
     struct stat st {};
     if (::stat(encoded.constData(), &st) == 0)
         info.device = st.st_dev;
 
     struct statvfs vfs {};
     if (::statvfs(encoded.constData(), &vfs) == 0) {
-        info.totalBytes = static_cast<quint64>(vfs.f_blocks) * vfs.f_frsize;
-        info.freeBytes = static_cast<quint64>(vfs.f_bavail) * vfs.f_frsize;
+        const auto unit = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
+        info.totalBytes = static_cast<quint64>(vfs.f_blocks) * unit;
+        info.freeBytes = static_cast<quint64>(vfs.f_bavail) * unit;
     }
     return info;
 }
@@ -85,6 +98,7 @@ MountInfo MountTable::makeMount(const QString &mountPoint, const QString &fsType
 QVector<MountInfo> MountTable::parseMountInfo(const QByteArray &data, QString *error)
 {
     QVector<MountInfo> result;
+    QSet<QPair<QString, quint64>> covered;
     const QList<QByteArray> lines = data.split('\n');
     for (const QByteArray &rawLine : lines) {
         const QByteArray line = rawLine.trimmed();
@@ -111,9 +125,16 @@ QVector<MountInfo> MountTable::parseMountInfo(const QByteArray &data, QString *e
         MountInfo info = makeMount(mountPoint, fsType, source, mountOptions + superOptions);
         bool idOk = false;
         info.mountId = before.at(0).toULongLong(&idOk);
+        // A mount stacked directly over another has the same path as its parent.
+        const quint64 parent = before.at(1).toULongLong();
+        if (idOk && parent && parent != info.mountId)
+            covered.insert({mountPoint, parent});
         result.append(info);
     }
 
+    result.removeIf([&](const MountInfo &mount) {
+        return covered.contains({mount.mountPoint, mount.mountId});
+    });
     std::sort(result.begin(), result.end(), [](const MountInfo &a, const MountInfo &b) {
         return a.mountPoint.size() > b.mountPoint.size();
     });
@@ -166,12 +187,12 @@ MountInfo MountTable::forPath(const QString &path) const
             continue;
         if (absolute == mount.mountPoint
             || absolute.startsWith(mount.mountPoint + QLatin1Char('/'))) {
-            return mount;
+            return probeMount(mount);
         }
     }
     for (const MountInfo &mount : m_mounts) {
         if (mount.mountPoint == QStringLiteral("/"))
-            return mount;
+            return probeMount(mount);
     }
     return {};
 }
