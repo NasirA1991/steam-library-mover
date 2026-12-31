@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/copyengine.h"
+#include "core/executor.h"
+#include "core/planner.h"
+#include "core/process_check.h"
+#include "core/scanner.h"
 #include "test_helpers.h"
 #include <QtTest>
 #include <fcntl.h>
@@ -11,6 +15,7 @@ namespace {
 enum class Fault { None, Write, Hole };
 Fault fault;
 int injected;
+QString failSyncDir;
 }
 
 // Force the copy path even on filesystems supporting reflinks.
@@ -42,11 +47,94 @@ extern "C" off_t __wrap_lseek(int fd, off_t offset, int whence)
     return __real_lseek(fd, offset, whence);
 }
 
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+    if (!failSyncDir.isEmpty()
+        && QFile::symLinkTarget(QString("/proc/self/fd/%1").arg(fd)) == failSyncDir) {
+        ++injected;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fsync(fd);
+}
+
 class TransferFaults : public QObject
 {
     Q_OBJECT
 private slots:
-    void cleanup() { fault = Fault::None; injected = 0; }
+    void initTestCase()
+    {
+        setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+            return ProcessUsage{};
+        });
+    }
+
+    void cleanup()
+    {
+        fault = Fault::None;
+        injected = 0;
+        failSyncDir.clear();
+    }
+
+    void manifestSync_data()
+    {
+        QTest::addColumn<bool>("rollback");
+        QTest::newRow("source") << false;
+        QTest::newRow("rollback") << true;
+    }
+
+    void manifestSync()
+    {
+        QFETCH(bool, rollback);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = testutil::makeFixtureSteam(temp);
+        qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+        qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
+        const auto mounts = MountTable::load();
+        const auto scan = scanSteam({root, InstallKind::Native}, mounts);
+        const auto plan = MovePlanner::plan(scan, 12345, temp.filePath("libraryB"), {}, mounts);
+        QVERIFY(!plan.hasBlocker());
+        const auto *game = plan.findComponent(ComponentKind::Game);
+        const auto *manifest = plan.findComponent(ComponentKind::Manifest);
+        QVERIFY(game && manifest);
+        QByteArray committed;
+        const auto result = MoveExecutor().execute(plan, mounts, [&](const MoveProgress &p) {
+            if (p.phase != Phase::UpdatingVdf)
+                return;
+            if (rollback) {
+                committed = testutil::readFile(plan.libraryFoldersPath);
+                QVERIFY(testutil::writeFile(plan.libraryFoldersPath, committed + "\n"));
+            } else {
+                failSyncDir = QFileInfo(manifest->source).absolutePath();
+            }
+        });
+        QVERIFY(QFileInfo::exists(game->source));
+        QVERIFY(QFileInfo::exists(game->destination));
+        if (!rollback) {
+            QVERIFY(result.ok);
+            QVERIFY(!result.cleanupErrors.isEmpty());
+            QVERIFY(!QFileInfo::exists(manifest->source));
+            QCOMPARE(injected, 1);
+            return;
+        }
+        QVERIFY(!result.ok);
+        QVERIFY(!committed.isEmpty());
+        QVERIFY(testutil::writeFile(plan.libraryFoldersPath, committed));
+        failSyncDir = QFileInfo(manifest->destination).absolutePath();
+        const auto journals = MoveExecutor::unfinishedOperations();
+        QCOMPARE(journals.size(), 1);
+        QString error;
+        QVERIFY(!MoveExecutor::rollbackOperation(journals.first(), &error));
+        QCOMPARE(injected, 1);
+        QVERIFY(!QFileInfo::exists(manifest->destination));
+        QVERIFY(QFileInfo::exists(game->destination));
+        failSyncDir.clear();
+        QVERIFY2(MoveExecutor::rollbackOperation(journals.first(), &error), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(game->destination));
+    }
+
     void sparse_data()
     {
         QTest::addColumn<bool>("unsupported");

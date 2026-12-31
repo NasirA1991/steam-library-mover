@@ -911,6 +911,11 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         return fail(QStringLiteral("Cannot remove the source manifest. The library database was "
                                    "restored; source data is intact."));
     }
+    // The database now points to the destination. If the unlink is not
+    // durable, preserve the source payload and report a committed warning.
+    QString syncError;
+    const bool removalSynced = fsutil::fsyncDir(QFileInfo(plan.game.manifestPath).absolutePath(),
+                                                &syncError);
     notify(Phase::RemovingSourceManifest, QStringLiteral("Source manifest removed"), QString(), plan.totalBytes);
 
     const bool cleanupRecorded = setPhase(
@@ -919,6 +924,11 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
     QStringList cleanupErrors;
     QStringList backupPaths;
     for (const Component &component : plan.components) {
+        if (!removalSynced) {
+            cleanupErrors.append(QStringLiteral("Source files kept after manifest sync failed: %1")
+                                     .arg(syncError));
+            break;
+        }
         if (!cleanupRecorded) {
             cleanupErrors.append(QStringLiteral("Could not journal cleanup. Source files were kept."));
             break;
@@ -1473,6 +1483,20 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error,
             return false;
     }
 
+    // A retry may find the manifest already unlinked after a failed sync.
+    const QString destinationManifest = manifest->destination;
+    if (!destinationManifest.isEmpty() && pathExistsNoFollow(destinationManifest)
+        && (!approved.contains(destinationManifest)
+            || approved.value(destinationManifest) != destinationId(destinationManifest)
+            || !QFile::remove(destinationManifest))) {
+        if (error)
+            *error = QStringLiteral("Cannot remove the destination manifest");
+        return false;
+    }
+
+    if (!fsutil::fsyncDir(QFileInfo(destinationManifest).absolutePath(), error))
+        return false;
+
     QStringList failures;
     for (const Component &component : plan.components) {
         if (component.skip || component.kind == ComponentKind::Manifest)
@@ -1487,16 +1511,6 @@ bool MoveExecutor::rollbackOperation(const QJsonObject &journal, QString *error,
         QString removeError;
         if (!fsutil::removeTree(component.destination, &removeError))
             failures.append(removeError);
-    }
-
-    const QString destinationManifest = manifest->destination;
-    if (!destinationManifest.isEmpty() && QFileInfo::exists(destinationManifest)
-        && (!approved.contains(destinationManifest)
-            || approved.value(destinationManifest) != destinationId(destinationManifest)
-            || !QFile::remove(destinationManifest))) {
-        if (error)
-            *error = QStringLiteral("Cannot remove the destination manifest");
-        return false;
     }
 
     if (!failures.isEmpty()) {
