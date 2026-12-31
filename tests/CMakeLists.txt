@@ -21,7 +21,7 @@ target_link_options(tst_mover PRIVATE -Wl,--wrap=statvfs)
 add_slm_test(tst_transferfaults)
 target_link_options(tst_transferfaults PRIVATE
     -Wl,--wrap=ioctl,--wrap=pwrite,--wrap=lseek,--wrap=fsync
-    -Wl,--wrap=renameat2,--wrap=syncfs,--wrap=posix_fadvise)
+    -Wl,--wrap=renameat2,--wrap=link,--wrap=fstatat,--wrap=syncfs,--wrap=posix_fadvise)
 add_slm_test(tst_doctor)
 add_executable(tst_scancache tst_scancache.cpp)
 target_link_libraries(tst_scancache PRIVATE slm_core Qt6::Test)

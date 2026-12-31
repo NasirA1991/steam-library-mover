@@ -67,8 +67,14 @@ signals:
 protected:
     void run() override
     {
-        const slm::MountTable mounts = slm::MountTable::fromMounts(m_scan.mounts);
         QString error;
+        const auto mounts = slm::MountTable::load(&error);
+        if (!mounts.isValid()) {
+            emit planReady({}, error);
+            return;
+        }
+        for (auto &library : m_scan.libraries)
+            library.mount = mounts.forPath(library.path);
         const slm::MovePlan plan = slm::MovePlanner::plan(
             m_scan, m_appId, m_destination, m_options, mounts, &error, m_reserved,
             [this] { return isInterruptionRequested(); });
@@ -181,10 +187,9 @@ class MoveThread : public QThread
 {
     Q_OBJECT
 public:
-    MoveThread(slm::MovePlan plan, slm::MountTable mounts, QObject *parent = nullptr)
+    explicit MoveThread(slm::MovePlan plan, QObject *parent = nullptr)
         : QThread(parent)
         , m_plan(std::move(plan))
-        , m_mounts(std::move(mounts))
     {
     }
 
@@ -200,9 +205,10 @@ signals:
 protected:
     void run() override
     {
+        // The executor loads live mounts on this worker at every checkpoint.
         slm::MoveExecutor executor;
         const slm::MoveResult result = executor.execute(
-            m_plan, m_mounts,
+            m_plan, {},
             [&](const slm::MoveProgress &progress) { emit progressChanged(progress); },
             [&]() { return m_cancelled.load(std::memory_order_relaxed); },
             [&]() { return m_paused.load(std::memory_order_relaxed); });
@@ -211,7 +217,6 @@ protected:
 
 private:
     slm::MovePlan m_plan;
-    slm::MountTable m_mounts;
     std::atomic_bool m_cancelled{false};
     std::atomic_bool m_paused{false};
 };

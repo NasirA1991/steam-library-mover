@@ -159,7 +159,6 @@ private:
 
     QVector<slm::SteamRoot> m_roots;
     slm::SteamScan m_scan;
-    slm::MountTable m_mounts;
     QString m_libraryFilter;
 
     QPointer<ScanThread> m_scanThread;

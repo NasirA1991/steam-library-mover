@@ -842,7 +842,6 @@ void MainWindow::resetSizes()
 void MainWindow::applyCachedScan(const slm::SteamScan &scan)
 {
     m_scan = scan;
-    m_mounts = slm::MountTable::fromMounts(scan.mounts);
     m_scanIsCached = true;
     resetSizes();
     distinguishLibraries(m_scan);
@@ -866,7 +865,6 @@ void MainWindow::onScanReady(const slm::SteamScan &scan, const QString &error)
     }
     m_scan = scan;
     m_scanIsCached = false;
-    m_mounts = slm::MountTable::fromMounts(scan.mounts);
     QString cacheError;
     if (!slm::ScanCache::save(scan, &cacheError)) {
         // Cache is a startup convenience only; failure is not fatal.
@@ -2104,7 +2102,7 @@ void MainWindow::startNextMove()
         plan.game.artworkPath);
 
     m_commitStarted = false;
-    auto *thread = new MoveThread(plan, m_mounts, this);
+    auto *thread = new MoveThread(plan, this);
     m_moveThread = thread;
     connect(thread, &MoveThread::progressChanged, this, &MainWindow::onMoveProgress);
     connect(thread, &MoveThread::moveFinished, this, &MainWindow::onMoveFinished);
@@ -2779,7 +2777,12 @@ void MainWindow::showDoctor()
             return;
         }
         QString error;
-        if (!slm::NtfsDoctor::fixCompatData(library, target, m_mounts, true, &error)) {
+        const slm::MountTable liveMounts = slm::MountTable::load(&error);
+        if (!liveMounts.isValid()) {
+            QMessageBox::critical(&dialog, QStringLiteral("Could not inspect mounts"), error);
+            return;
+        }
+        if (!slm::NtfsDoctor::fixCompatData(library, target, liveMounts, true, &error)) {
             QMessageBox::critical(&dialog, QStringLiteral("Could not fix compatdata"), error);
             return;
         }

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/copyengine.h"
 #include "core/executor.h"
+#include "core/fileops.h"
+#include "core/filetree.h"
 #include "core/planner.h"
 #include "core/process_check.h"
 #include "core/scanner.h"
 #include "test_helpers.h"
+#include <QScopeGuard>
 #include <QtTest>
 #include <atomic>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -15,11 +19,20 @@ using namespace slm;
 
 namespace {
 enum class Fault { None, Write, Hole, Sync };
+enum class RenameFault { None, AllEinval, FilesOnlyEinval };
 Fault fault;
+RenameFault renameFault = RenameFault::None;
+bool failLinkEperm = false;
 int injected;
+int linkFallbackCalls;
 QString failSyncDir;
 QByteArray interruptPath;
 QString watchedDirectory;
+QStringList syncedDirs;
+bool recordSyncedDirs = false;
+QByteArray crossDeviceName;
+QByteArray plantBeforeLinkPath;
+QByteArray plantBeforeLinkData;
 std::atomic_bool synced, advised, earlyAdvice;
 }
 
@@ -68,17 +81,63 @@ extern "C" int __real_renameat2(int, const char *, int, const char *, unsigned);
 extern "C" int __wrap_renameat2(int fromDir, const char *from, int toDir, const char *to,
                                 unsigned flags)
 {
+    if (flags & RENAME_NOREPLACE) {
+        if (renameFault == RenameFault::AllEinval) {
+            ++injected;
+            errno = EINVAL;
+            return -1;
+        }
+        if (renameFault == RenameFault::FilesOnlyEinval) {
+            struct stat st {};
+            if (::lstat(from, &st) == 0 && S_ISREG(st.st_mode)) {
+                ++injected;
+                errno = EINVAL;
+                return -1;
+            }
+        }
+    }
     const int rc = __real_renameat2(fromDir, from, toDir, to, flags);
     if (rc == 0 && interruptPath == to)
         _exit(77);
     return rc;
 }
 
+extern "C" int __real_link(const char *, const char *);
+extern "C" int __wrap_link(const char *oldpath, const char *newpath)
+{
+    if (failLinkEperm) {
+        ++injected;
+        errno = EPERM;
+        return -1;
+    }
+    if (!plantBeforeLinkPath.isEmpty() && newpath && plantBeforeLinkPath == newpath) {
+        const int fd = ::open(newpath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            (void)::write(fd, plantBeforeLinkData.constData(),
+                          static_cast<size_t>(plantBeforeLinkData.size()));
+            ::close(fd);
+        }
+    }
+    ++linkFallbackCalls;
+    return __real_link(oldpath, newpath);
+}
+
+extern "C" int __real_fstatat(int, const char *, struct stat *, int);
+extern "C" int __wrap_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
+{
+    const int rc = __real_fstatat(dirfd, pathname, statbuf, flags);
+    if (rc == 0 && !crossDeviceName.isEmpty() && pathname && crossDeviceName == pathname)
+        statbuf->st_dev += 1;
+    return rc;
+}
+
 extern "C" int __real_syncfs(int);
 extern "C" int __wrap_syncfs(int fd)
 {
-    if (!watchedDirectory.isEmpty()
-        && QFile::symLinkTarget(QString("/proc/self/fd/%1").arg(fd)) == watchedDirectory) {
+    const QString target = QFile::symLinkTarget(QString("/proc/self/fd/%1").arg(fd));
+    if (recordSyncedDirs && !target.isEmpty())
+        syncedDirs.append(target);
+    if (!watchedDirectory.isEmpty() && target == watchedDirectory) {
         if (fault == Fault::Sync) {
             ++injected;
             errno = EIO;
@@ -130,10 +189,20 @@ private slots:
     void cleanup()
     {
         fault = Fault::None;
+        renameFault = RenameFault::None;
+        failLinkEperm = false;
         injected = 0;
+        linkFallbackCalls = 0;
         failSyncDir.clear();
+        interruptPath.clear();
         watchedDirectory.clear();
+        syncedDirs.clear();
+        recordSyncedDirs = false;
+        crossDeviceName.clear();
+        plantBeforeLinkPath.clear();
+        plantBeforeLinkData.clear();
         synced = advised = earlyAdvice = false;
+        qunsetenv("SLM_MOUNTINFO_FILE");
     }
 
     void verificationBarrier_data()
@@ -303,6 +372,249 @@ private slots:
             QVERIFY(!error.isEmpty());
             QVERIFY(!QFileInfo::exists(dst + "/x"));
         }
+    }
+
+    void exclusiveRenameUnavailable_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("dir-unsupported-fails-early") << QStringLiteral("dir-unsupported");
+        QTest::newRow("metadata-link-fallback") << QStringLiteral("metadata-link");
+        QTest::newRow("metadata-no-clobber") << QStringLiteral("metadata-no-clobber");
+        QTest::newRow("metadata-no-link-fails-early") << QStringLiteral("metadata-no-link");
+    }
+
+    void exclusiveRenameUnavailable()
+    {
+        QFETCH(QString, mode);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto plan = fixturePlan(temp);
+        QVERIFY(!plan.hasBlocker());
+        const auto *game = plan.findComponent(ComponentKind::Game);
+        const auto *manifest = plan.findComponent(ComponentKind::Manifest);
+        QVERIFY(game && manifest);
+
+        if (mode == QStringLiteral("dir-unsupported")) {
+            renameFault = RenameFault::AllEinval;
+            const auto result = MoveExecutor().execute(plan, mounts);
+            QVERIFY(!result.ok);
+            QVERIFY2(result.error.contains(QStringLiteral("RENAME_NOREPLACE")),
+                     qPrintable(result.error));
+            QVERIFY(!QFileInfo::exists(game->destination));
+            QVERIFY(MoveExecutor::unfinishedOperations().isEmpty());
+            return;
+        }
+        if (mode == QStringLiteral("metadata-no-link")) {
+            renameFault = RenameFault::FilesOnlyEinval;
+            failLinkEperm = true;
+            const auto result = MoveExecutor().execute(plan, mounts);
+            QVERIFY(!result.ok);
+            QVERIFY2(result.error.contains(QStringLiteral("hard links")),
+                     qPrintable(result.error));
+            QVERIFY(!QFileInfo::exists(game->destination));
+            QVERIFY(MoveExecutor::unfinishedOperations().isEmpty());
+            return;
+        }
+        if (mode == QStringLiteral("metadata-link")) {
+            renameFault = RenameFault::FilesOnlyEinval;
+            const auto result = MoveExecutor().execute(plan, mounts);
+            QVERIFY2(result.ok, qPrintable(result.error));
+            QVERIFY(linkFallbackCalls > 0);
+            QVERIFY(QFileInfo::exists(manifest->destination));
+            QVERIFY(!QFileInfo::exists(manifest->source));
+            return;
+        }
+
+        // metadata-no-clobber: renameat2 unsupported for files; a concurrent
+        // file appearing right before ::link() must fail atomically with EEXIST
+        // and never be overwritten.
+        renameFault = RenameFault::FilesOnlyEinval;
+        const QByteArray sentinel("do-not-overwrite");
+        plantBeforeLinkPath = QFile::encodeName(manifest->destination);
+        plantBeforeLinkData = sentinel;
+        const auto result = MoveExecutor().execute(plan, mounts);
+        QVERIFY(!result.ok);
+        QVERIFY(linkFallbackCalls > 0);
+        QCOMPARE(testutil::readFile(manifest->destination), sentinel);
+        QVERIFY(QFileInfo::exists(manifest->source));
+    }
+
+    void staleReadOnlySnapshotDoesNotBlockMove()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto plan = fixturePlan(temp);
+        QVERIFY(!plan.hasBlocker());
+        auto stale = testutil::makeMount(temp.path());
+        stale.readOnly = true;
+        const auto result = MoveExecutor().execute(plan, MountTable::fromMounts({stale}));
+        QVERIFY2(result.ok, qPrintable(result.error));
+    }
+
+    void changedDestination_data()
+    {
+        QTest::addColumn<QByteArray>("mount");
+        QTest::newRow("read-only") << QByteArray(" ro - ext4 /dev/test ro");
+        QTest::newRow("volatile") << QByteArray(" rw - tmpfs tmpfs rw");
+        QTest::newRow("network") << QByteArray(" rw - nfs server:/library rw");
+    }
+
+    void changedDestination()
+    {
+        QFETCH(QByteArray, mount);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto plan = fixturePlan(temp);
+        QVERIFY(!plan.hasBlocker());
+        const auto path = qEnvironmentVariable("SLM_MOUNTINFO_FILE");
+        const auto updated = testutil::readFile(path) + "37 36 98:1 / "
+            + QFile::encodeName(plan.destLibraryPath) + mount + "\n";
+        bool changed = false;
+        const auto result = MoveExecutor().execute(plan, mounts, [&](const MoveProgress &progress) {
+            if (progress.phase == Phase::Syncing)
+                changed = testutil::writeFile(path, updated);
+        });
+        QVERIFY(changed);
+        QVERIFY(!result.ok);
+        QVERIFY(QFileInfo::exists(plan.game.manifestPath));
+        QVERIFY(QFileInfo::exists(plan.findComponent(ComponentKind::Game)->source));
+        QVERIFY(!QFileInfo::exists(plan.findComponent(ComponentKind::Manifest)->destination));
+    }
+
+    void freshMountCheckpointsAndSyncGrouping()
+    {
+        // Part 1: Stale rw mount table passed to execute(), while live
+        // mountinfo flips destination to read-only before commit.
+        {
+            QTemporaryDir temp;
+            QVERIFY(temp.isValid());
+            const QString mountFile = temp.filePath(QStringLiteral("slm-mountinfo"));
+            const auto root = testutil::makeFixtureSteam(temp);
+            const QString dest = temp.filePath(QStringLiteral("libraryB"));
+            const QByteArray rwLine = QByteArrayLiteral("36 35 98:0 / ")
+                + QFile::encodeName(QDir(temp.path()).absolutePath())
+                + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-test rw\n");
+            QVERIFY(testutil::writeFile(mountFile, rwLine));
+            qputenv("SLM_STATE_DIR", temp.filePath(QStringLiteral("state")).toUtf8());
+            qputenv("SLM_MOUNTINFO_FILE", mountFile.toUtf8());
+
+            const MountTable staleMounts = MountTable::load();
+            const auto scan = scanSteam({root, InstallKind::Native}, staleMounts);
+            const auto plan = MovePlanner::plan(scan, 12345, dest, {}, staleMounts);
+            QVERIFY(!plan.hasBlocker());
+            const auto *manifest = plan.findComponent(ComponentKind::Manifest);
+            QVERIFY(manifest);
+
+            bool flippedRo = false;
+            const auto result = MoveExecutor().execute(plan, staleMounts, [&](const MoveProgress &p) {
+                if (p.phase == Phase::Verifying && !flippedRo) {
+                    const QByteArray roMount = rwLine
+                        + QByteArrayLiteral("37 36 98:1 / ")
+                        + QFile::encodeName(QDir(dest).absolutePath())
+                        + QByteArrayLiteral(" ro,relatime - ext4 /dev/slm-dest ro\n");
+                    flippedRo = testutil::writeFile(mountFile, roMount);
+                }
+            });
+            QVERIFY(flippedRo);
+            QVERIFY(!result.ok);
+            QVERIFY2(result.error.contains(QStringLiteral("read-only")), qPrintable(result.error));
+            QVERIFY(!QFileInfo::exists(manifest->destination));
+            QVERIFY(QFileInfo::exists(manifest->source));
+        }
+
+        // Part 2: Fresh mount snapshot for sync grouping splits Game and Prefix
+        // onto two separate mounts that were one mount in staleMounts.
+        {
+            QTemporaryDir temp;
+            QVERIFY(temp.isValid());
+            const QString mountFile = temp.filePath(QStringLiteral("slm-mountinfo"));
+            const auto root = testutil::makeFixtureSteam(temp, false);
+            const QString source = temp.filePath(QStringLiteral("libraryA"));
+            const QString dest = temp.filePath(QStringLiteral("libraryB"));
+            const QString sharedCompat = root + QStringLiteral("/steamapps/compatdata");
+            QVERIFY(QDir().mkpath(source + QStringLiteral("/steamapps/compatdata/12345/pfx")));
+            QVERIFY(testutil::writeFile(
+                source + QStringLiteral("/steamapps/compatdata/12345/pfx/system.reg"), "pfx"));
+            QVERIFY(QDir().mkpath(sharedCompat));
+            QVERIFY(testutil::createSymlink(sharedCompat,
+                                            dest + QStringLiteral("/steamapps/compatdata")));
+
+            const QByteArray singleMount = QByteArrayLiteral("36 35 98:0 / ")
+                + QFile::encodeName(QDir(temp.path()).absolutePath())
+                + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-test rw\n");
+            QVERIFY(testutil::writeFile(mountFile, singleMount));
+            qputenv("SLM_STATE_DIR", temp.filePath(QStringLiteral("state")).toUtf8());
+            qputenv("SLM_MOUNTINFO_FILE", mountFile.toUtf8());
+
+            const MountTable staleMounts = MountTable::load();
+            const auto scan = scanSteam({root, InstallKind::Native}, staleMounts);
+            const auto plan = MovePlanner::plan(scan, 12345, dest, {}, staleMounts);
+            QVERIFY(!plan.hasBlocker());
+
+            bool splitMounts = false;
+            const auto result = MoveExecutor().execute(plan, staleMounts, [&](const MoveProgress &p) {
+                if (p.phase == Phase::Verifying && !splitMounts) {
+                    const QByteArray twoMounts = singleMount
+                        + QByteArrayLiteral("37 36 98:1 / ")
+                        + QFile::encodeName(QDir(dest).absolutePath())
+                        + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-dest rw\n")
+                        + QByteArrayLiteral("38 36 98:2 / ")
+                        + QFile::encodeName(QDir(sharedCompat).absolutePath())
+                        + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-pfx rw\n");
+                    splitMounts = testutil::writeFile(mountFile, twoMounts);
+                    syncedDirs.clear();
+                    recordSyncedDirs = true;
+                }
+            });
+            recordSyncedDirs = false;
+            QVERIFY(splitMounts);
+            QVERIFY2(result.ok, qPrintable(result.error));
+            const bool syncedDest = std::any_of(syncedDirs.cbegin(), syncedDirs.cend(),
+                                                [&](const QString &d) {
+                                                    return d.startsWith(dest);
+                                                });
+            const bool syncedPrefix = std::any_of(syncedDirs.cbegin(), syncedDirs.cend(),
+                                                  [&](const QString &d) {
+                                                      return d.startsWith(sharedCompat);
+                                                  });
+            QVERIFY2(syncedDest, qPrintable(syncedDirs.join(QStringLiteral(", "))));
+            QVERIFY2(syncedPrefix, qPrintable(syncedDirs.join(QStringLiteral(", "))));
+        }
+    }
+
+    void crossDeviceScanAndModePreservationOnRemoveFailure()
+    {
+        if (::geteuid() == 0)
+            QSKIP("Permission tests must run as a normal user");
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString root = temp.filePath(QStringLiteral("tree"));
+        const QString roDir = root + QStringLiteral("/ro500");
+        const QString mountDir = roDir + QStringLiteral("/nested-mount");
+        QVERIFY(QDir().mkpath(mountDir));
+        QVERIFY(testutil::writeFile(roDir + QStringLiteral("/removable.txt"), "hello"));
+        QVERIFY(testutil::writeFile(mountDir + QStringLiteral("/inside.txt"), "other-dev"));
+
+        // 1. FileTree::scan refuses crossing a filesystem boundary consistently with removeTree.
+        crossDeviceName = QByteArrayLiteral("nested-mount");
+        const FileTree tree = FileTree::scan(root);
+        QVERIFY(!tree.ok);
+        QVERIFY2(tree.error.contains(QStringLiteral("filesystem boundary")),
+                 qPrintable(tree.error));
+
+        // 2. removeTree fails on cross-device child inside a user-owned 0500 dir,
+        //    reports a non-empty error, and restores the 0500 mode on failure.
+        const auto restore = qScopeGuard([&] {
+            ::chmod(QFile::encodeName(roDir).constData(), 0700);
+        });
+        QCOMPARE(::chmod(QFile::encodeName(roDir).constData(), 0500), 0);
+        QString error;
+        QVERIFY(!fsutil::removeTree(root, &error));
+        QVERIFY2(error.contains(QStringLiteral("filesystem boundary")), qPrintable(error));
+        struct stat st {};
+        QCOMPARE(::lstat(QFile::encodeName(roDir).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0500));
+        QVERIFY(QFileInfo::exists(mountDir + QStringLiteral("/inside.txt")));
     }
 };
 QTEST_GUILESS_MAIN(TransferFaults)

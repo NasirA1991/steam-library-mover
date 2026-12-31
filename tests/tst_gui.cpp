@@ -43,6 +43,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <atomic>
 #include <memory>
 
 #include <unistd.h>
@@ -68,6 +69,7 @@ private slots:
     void recoverInterruptedMove_data();
     void recoverInterruptedMove();
     void batchMoveFlow();
+    void batchMoveUsesFreshMountsBetweenGames();
     void restoreDriveSortModeDoesNotCrash();
 };
 
@@ -795,6 +797,120 @@ void GuiTest::batchMoveFlow()
     // The fake mount table goes away with the temporary directory; later tests
     // must not try to load it.
     qunsetenv("SLM_MOUNTINFO_FILE");
+    window.close();
+}
+
+void GuiTest::batchMoveUsesFreshMountsBetweenGames()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/common/Test Game 2"));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/common/Test Game 2/game.dat"),
+                                QByteArray(4096, 'B')));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf"),
+                                testutil::manifestText(12346, "Test Game 2", "Test Game 2", 4, 4096)
+                                    .toUtf8()));
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
+    std::atomic_bool flippedRo{false};
+    // Deterministically flip destination to read-only right after Game 1
+    // commits its manifest (during Game 1's cleanup process check) so Game 2
+    // must fail preflight using fresh mounts rather than scan-era state.
+    slm::setProcessInspectorForTesting([&](const QStringList &, const QStringList &) {
+        if (!flippedRo.load(std::memory_order_relaxed)
+            && (QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"))
+                || QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf")))) {
+            const QByteArray roData = QByteArrayLiteral("36 35 98:0 / ")
+                + QFile::encodeName(QDir(temp.path()).absolutePath())
+                + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-test rw\n")
+                + QByteArrayLiteral("37 36 98:1 / ")
+                + QFile::encodeName(QDir(destLibrary).absolutePath())
+                + QByteArrayLiteral(" ro,relatime - ext4 /dev/slm-dest ro\n");
+            if (testutil::writeFile(mountInfoFile, roData))
+                flippedRo.store(true, std::memory_order_relaxed);
+        }
+        return slm::ProcessUsage{};
+    });
+    const auto envCleanup = qScopeGuard([] {
+        qunsetenv("SLM_MOUNTINFO_FILE");
+        slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+            return slm::ProcessUsage{};
+        });
+    });
+
+    MainWindow window;
+    window.show();
+    auto *table = window.findChild<QTableView *>();
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->model() && table->model()->rowCount() == 2, 8000);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+    QComboBox *destination = nullptr;
+    for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+        if (combo->findData(slm::canonicalOrAbsolute(destLibrary)) >= 0) {
+            destination = combo;
+            break;
+        }
+    }
+    QVERIFY(destination);
+    destination->setCurrentIndex(destination->findData(slm::canonicalOrAbsolute(destLibrary)));
+    table->selectAll();
+    QVERIFY(QMetaObject::invokeMethod(&window, "reviewMove", Qt::DirectConnection));
+
+    bool reviewAccepted = false;
+    bool summaryClosed = false;
+    QString summaryText;
+    QTimer watcher;
+    watcher.setInterval(20);
+    QObject::connect(&watcher, &QTimer::timeout, [&]() {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *dialog = qobject_cast<QDialog *>(widget);
+            if (!dialog || !dialog->isVisible())
+                continue;
+            if (!reviewAccepted && dialog->windowTitle() == QStringLiteral("Review transfer")) {
+                if (auto *start = dialog->findChild<QPushButton *>(QStringLiteral("startTransfer"));
+                    start && start->isEnabled()) {
+                    start->click();
+                    reviewAccepted = true;
+                }
+            }
+            if (auto *message = qobject_cast<QMessageBox *>(dialog)) {
+                if (message->windowTitle() == QStringLiteral("Steam Library Mover")) {
+                    summaryText = message->text() + QLatin1Char('\n')
+                        + message->informativeText() + QLatin1Char('\n')
+                        + message->detailedText();
+                    if (!summaryClosed) {
+                        if (QAbstractButton *close = message->button(QMessageBox::Close))
+                            close->click();
+                        else
+                            message->accept();
+                        summaryClosed = true;
+                    }
+                } else {
+                    message->accept();
+                }
+            }
+        }
+    });
+    watcher.start();
+    QTRY_VERIFY_WITH_TIMEOUT(reviewAccepted, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(summaryClosed, 15000);
+    watcher.stop();
+
+    QVERIFY(flippedRo.load());
+    const bool moved1 = QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    const bool moved2 = QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf"));
+    QVERIFY2(moved1 != moved2, "Expected exactly one game to finish before read-only remount stopped the second");
+    QVERIFY2(summaryText.contains(QStringLiteral("read-only"), Qt::CaseInsensitive),
+             qPrintable(summaryText));
     window.close();
 }
 

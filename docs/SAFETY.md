@@ -12,6 +12,12 @@ and ordering described here; do not weaken them casually.
 - The user has write access to both libraries and enough free space.
 - No destination game, manifest, shader cache, Workshop data, or **different** Proton prefix exists.
 - The destination filesystem can represent every filename (NTFS/exFAT/FAT32 checks run first).
+- FAT32 and exFAT destinations cannot preserve hard links. Planning blocks a component
+  when two or more names in its tree refer to the same regular file. A single name with an
+  additional link outside the tree can still be copied.
+- A moved Proton prefix is checked against its resolved destination filesystem. A Linux
+  prefix target can contain names that would be invalid on the Windows game drive. Special
+  files such as FIFOs block the move during planning.
 - The tool is not running as root.
 
 The planner records these as blockers and the executor rechecks the important ones immediately
@@ -19,6 +25,20 @@ before modifying anything. During copy and verification it also polls for Steam,
 Proton/Wine processes every 30 seconds; if one starts, the operation stops before commit and can
 be resumed after it is closed. The GUI and CLI also hold a machine-wide advisory lock so two
 instances, including instances under different users, cannot modify libraries at the same time.
+
+Before copying, the executor probes exclusive rename support with temporary entries in the
+relevant directories. Directories require `RENAME_NOREPLACE`. A driver that lacks it will
+stop the move before copying. For regular metadata files the mover can create a hard link
+at the final name and unlink the staging name. A concurrent file at the final name blocks
+publication. Mount checks use fresh snapshots for each game, sync grouping and commit.
+
+## NTFS Doctor
+
+The Doctor resolves existing ancestors before creating a target. It rejects read-only,
+network, volatile, Windows and unrecognized targets. Hidden files and dangling symlinks
+count as data when checking the old directory. It stages a replacement link beside an
+existing link and renames it into place. Replacing an empty real directory requires
+`RENAME_EXCHANGE`. Without that operation the original directory stays in place.
 
 ## Move transaction
 
@@ -184,8 +204,12 @@ batch requirement (including the safety margin) before queueing.
 - Symlinks are unlinked, never followed.
 - Source payloads are renamed to a hidden trash name and then removed recursively without traversal
   through symlinks. Deletion is anchored at directory descriptors, opens children with `O_NOFOLLOW`,
-  and refuses to cross a mount boundary. If the quarantine rename fails, cleanup stops with a warning
-  instead of deleting in place.
+  and rejects changes of device, as does the initial tree scan. Same-device bind mounts
+  cannot be distinguished by this check. If the quarantine rename fails, cleanup stops
+  with a warning.
+- Cleanup can temporarily grant owner permissions on a directory owned by the current
+  user inside the removal tree. On failure it attempts to restore the original mode.
+  Opening an unreadable directory this way requires Linux `/proc/self/fd` access.
 - The compatdata library symlink itself is never removed.
 
 ## Known limitations

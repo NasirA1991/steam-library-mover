@@ -257,10 +257,166 @@ bool sourceUnchanged(const Component &component, const QByteArray &verified, QSt
     return false;
 }
 
-bool renameExclusive(const QString &from, const QString &to)
+bool isExclusiveRenameUnsupported(int err)
 {
-    return ::renameat2(AT_FDCWD, QFile::encodeName(from).constData(),
-                       AT_FDCWD, QFile::encodeName(to).constData(), RENAME_NOREPLACE) == 0;
+    return err == EINVAL || err == ENOSYS || err == EOPNOTSUPP || err == ENOTSUP;
+}
+
+bool isHardLinkUnsupported(int err)
+{
+    return err == EPERM || err == ENOTSUP || err == EOPNOTSUPP || err == ENOSYS || err == EINVAL;
+}
+
+bool renameExclusiveDir(const QString &from, const QString &to, QString *error)
+{
+    if (::renameat2(AT_FDCWD, QFile::encodeName(from).constData(),
+                    AT_FDCWD, QFile::encodeName(to).constData(), RENAME_NOREPLACE)
+        == 0) {
+        return true;
+    }
+    const int savedErrno = errno;
+    if (error) {
+        if (isExclusiveRenameUnsupported(savedErrno)) {
+            *error = QStringLiteral("Filesystem for %1 does not support atomic non-overwriting "
+                                    "directory rename (RENAME_NOREPLACE). If this is an NTFS drive "
+                                    "mounted with ntfs-3g/FUSE, mount it with the kernel ntfs3 "
+                                    "driver or use a Linux filesystem.")
+                         .arg(QFileInfo(to).absolutePath());
+        } else {
+            *error = QString::fromLocal8Bit(::strerror(savedErrno));
+        }
+    }
+    errno = savedErrno;
+    return false;
+}
+
+bool renameExclusiveFile(const QString &from, const QString &to, QString *error)
+{
+    const QByteArray fromEncoded = QFile::encodeName(from);
+    const QByteArray toEncoded = QFile::encodeName(to);
+    if (::renameat2(AT_FDCWD, fromEncoded.constData(), AT_FDCWD, toEncoded.constData(),
+                    RENAME_NOREPLACE)
+        == 0) {
+        return true;
+    }
+    const int renameErrno = errno;
+    if (isExclusiveRenameUnsupported(renameErrno)) {
+        // Atomic no-clobber publication for regular files: ::link() fails with
+        // EEXIST if `to` already exists and preserves the staged inode identity.
+        if (::link(fromEncoded.constData(), toEncoded.constData()) == 0) {
+            if (::unlink(fromEncoded.constData()) == 0 || errno == ENOENT)
+                return true;
+            // The new name is already visible. Keep its journal ownership.
+            if (error)
+                *error = QStringLiteral("Published %1 but could not remove %2: %3")
+                             .arg(to, from, QString::fromLocal8Bit(::strerror(errno)));
+            return false;
+        }
+        const int linkErrno = errno;
+        if (error) {
+            if (isHardLinkUnsupported(linkErrno)) {
+                *error = QStringLiteral("Filesystem for %1 supports neither atomic non-overwriting "
+                                        "rename (RENAME_NOREPLACE) nor hard links for safe metadata "
+                                        "publication.")
+                             .arg(QFileInfo(to).absolutePath());
+            } else {
+                *error = QString::fromLocal8Bit(::strerror(linkErrno));
+            }
+        }
+        errno = linkErrno;
+        return false;
+    }
+    if (error)
+        *error = QString::fromLocal8Bit(::strerror(renameErrno));
+    errno = renameErrno;
+    return false;
+}
+
+QString deepestExistingDir(const QString &path)
+{
+    QString current = QDir::cleanPath(path);
+    while (!current.isEmpty()) {
+        if (isDirectoryNoFollow(current))
+            return current;
+        const QString parent = QDir::cleanPath(QFileInfo(current).absolutePath());
+        if (parent == current)
+            break;
+        current = parent;
+    }
+    return {};
+}
+
+bool probeExclusiveRenameSupport(const MovePlan &plan, QString *error)
+{
+    QSet<QPair<QString, bool>> targets;
+    const auto addTarget = [&](const QString &path, bool isDir) {
+        if (path.isEmpty())
+            return;
+        const QString dir = deepestExistingDir(QFileInfo(path).absolutePath());
+        if (!dir.isEmpty())
+            targets.insert({dir, isDir});
+    };
+    for (const Component &component : plan.components) {
+        if (component.skip)
+            continue;
+        const bool isDir = component.kind != ComponentKind::Manifest
+            && component.kind != ComponentKind::WorkshopManifest;
+        addTarget(component.destination, isDir);
+        if (component.kind != ComponentKind::Manifest)
+            addTarget(component.source, isDir);
+    }
+
+    for (const auto &entry : targets) {
+        const QString &dir = entry.first;
+        const bool isDir = entry.second;
+        const QString suffix = fsutil::uniqueSuffix();
+        const QString probeA = joinPath(dir, QStringLiteral(".slm-probe-a-") + suffix);
+        const QString probeB = joinPath(dir, QStringLiteral(".slm-probe-b-") + suffix);
+        const QByteArray encodedA = QFile::encodeName(probeA);
+        const QByteArray encodedB = QFile::encodeName(probeB);
+
+        if (isDir) {
+            if (::mkdir(encodedA.constData(), 0700) != 0) {
+                if (error) {
+                    *error = QStringLiteral("Cannot probe atomic directory rename in %1: %2")
+                                 .arg(dir, QString::fromLocal8Bit(::strerror(errno)));
+                }
+                return false;
+            }
+            QString renameError;
+            const bool ok = renameExclusiveDir(probeA, probeB, &renameError);
+            if (ok) {
+                (void)::rmdir(encodedB.constData());
+            } else {
+                (void)::rmdir(encodedA.constData());
+                if (error)
+                    *error = renameError;
+                return false;
+            }
+        } else {
+            const int fd = ::open(encodedA.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                                  0600);
+            if (fd < 0) {
+                if (error) {
+                    *error = QStringLiteral("Cannot probe atomic metadata publication in %1: %2")
+                                 .arg(dir, QString::fromLocal8Bit(::strerror(errno)));
+                }
+                return false;
+            }
+            ::close(fd);
+            QString renameError;
+            const bool ok = renameExclusiveFile(probeA, probeB, &renameError);
+            if (ok) {
+                (void)::unlink(encodedB.constData());
+            } else {
+                (void)::unlink(encodedA.constData());
+                if (error)
+                    *error = renameError;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool removeSourcePayload(const Component &component, quint32 appId, const QByteArray &verified,
@@ -271,13 +427,17 @@ bool removeSourcePayload(const Component &component, quint32 appId, const QByteA
         *error = QStringLiteral("Refusing to delete a source that is also the destination: %1").arg(path);
         return false;
     }
+    const bool isDir = component.kind != ComponentKind::WorkshopManifest;
     const QString parent = QFileInfo(path).absolutePath();
     const QString hidden = joinPath(parent, QStringLiteral(".slm-%1-%2-%3")
         .arg(keepBackup ? QStringLiteral("backup") : QStringLiteral("trash"))
         .arg(appId).arg(fsutil::uniqueSuffix()));
-    if (!renameExclusive(path, hidden)) {
-        *error = QStringLiteral("Could not quarantine %1: %2")
-                     .arg(path, QString::fromLocal8Bit(::strerror(errno)));
+    QString renameError;
+    const bool quarantined = isDir
+        ? renameExclusiveDir(path, hidden, &renameError)
+        : renameExclusiveFile(path, hidden, &renameError);
+    if (!quarantined) {
+        *error = QStringLiteral("Could not quarantine %1: %2").arg(path, renameError);
         return false;
     }
     if (keepBackup) {
@@ -290,7 +450,10 @@ bool removeSourcePayload(const Component &component, quint32 appId, const QByteA
     Component detached = component;
     detached.source = hidden;
     if (!sourceUnchanged(detached, verified, error)) {
-        const bool restored = renameExclusive(hidden, path);
+        QString restoreError;
+        const bool restored = isDir
+            ? renameExclusiveDir(hidden, path, &restoreError)
+            : renameExclusiveFile(hidden, path, &restoreError);
         if (!restored)
             backupPaths->append(hidden);
         *error = QStringLiteral("Source changed or could not be verified. Files kept at %1")
@@ -338,16 +501,22 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         }
     }
     QString stateError;
+    // Keep the public API compatible, but never authorize work from a scan-era snapshot.
+    Q_UNUSED(mounts)
     {
         MountTable live = MountTable::load(&stateError);
         if (!live.isValid()) {
             result.error = QStringLiteral("Cannot inspect current mounts: %1").arg(stateError);
             return result;
         }
-        if (!MovePlanner::revalidateMountState(plan, live, &stateError)) {
+        if (!MovePlanner::revalidate(plan, live, &stateError)) {
             result.error = QStringLiteral("Preflight failed: %1").arg(stateError);
             return result;
         }
+    }
+    if (!probeExclusiveRenameSupport(plan, &stateError)) {
+        result.error = QStringLiteral("Preflight failed: %1").arg(stateError);
+        return result;
     }
     if (!JournalStore::ensure(&stateError)) {
         result.error = stateError;
@@ -421,7 +590,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
     };
     // Persist ownership before the final name can become visible. A crash
     // on either side of rename leaves the destination absent or identifiable.
-    auto publish = [&](const Component &component, const QString &staged, QString *error) {
+    auto publish = [&](const Component &component, const QString &staged, bool isDirectory,
+                       QString *error) {
         const QString path = component.destination;
         const auto id = destinationId(staged);
         auto created = journal.value(QStringLiteral("created")).toObject();
@@ -431,10 +601,15 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             *error = QStringLiteral("Cannot record destination identity for %1").arg(path);
             return false;
         }
-        if (!renameExclusive(staged, path)) {
+        QString renameError;
+        const bool published = isDirectory
+            ? renameExclusiveDir(staged, path, &renameError)
+            : renameExclusiveFile(staged, path, &renameError);
+        if (!published) {
             *error = QStringLiteral("Cannot create %1 without replacing existing data: %2")
-                         .arg(path, QString::fromLocal8Bit(::strerror(errno)));
-            created.remove(path);
+                         .arg(path, renameError);
+            if (destinationId(path) != id)
+                created.remove(path);
             journal.insert(QStringLiteral("created"), created);
             writeJournal();
             return false;
@@ -455,7 +630,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             return false;
         }
         const QString staged = file.fileName();
-        if (!publish(component, staged, error))
+        if (!publish(component, staged, false, error))
             return false;
         file.setAutoRemove(false);
         return true;
@@ -509,10 +684,6 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                      plan.totalBytes);
         return result;
     };
-
-    setPhase(Phase::Planned, QStringLiteral("Revalidating"));
-    if (!MovePlanner::revalidate(plan, mounts, &stateError))
-        return fail(QStringLiteral("Preflight failed: %1").arg(stateError));
 
     if (!resuming) {
         if (!backupFile(plan.libraryFoldersPath,
@@ -696,7 +867,7 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                  .arg(component.destination, QString::fromLocal8Bit(::strerror(errno)));
                 return false;
             }
-            if (!publish(component, staged, copyError)) {
+            if (!publish(component, staged, true, copyError)) {
                 ::rmdir(QFile::encodeName(staged).constData());
                 return false;
             }
@@ -761,8 +932,9 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             // An incomplete component now needs a full write. Refresh after
             // reclaiming it so a nearly full drive does not count it twice.
             const auto live = MountTable::load(&stateError);
-            if (!live.isValid() || !MovePlanner::revalidateMountState(plan, live, &stateError))
+            if (!live.isValid() || !MovePlanner::revalidateMountState(plan, live, &stateError)) {
                 return fail(stateError);
+            }
         }
 
         if (!copyComponent(&stateError)) {
@@ -828,19 +1000,28 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
 
     // Make the copied data durable before creating the manifest.
     setPhase(Phase::Syncing, QStringLiteral("Syncing destination filesystems"));
-    QSet<QString> syncedMounts;
-    for (const Component &component : plan.components) {
-        if (component.skip || component.destination.isEmpty())
-            continue;
-        const QString checkPath = isDirectoryNoFollow(component.destination)
-            ? component.destination
-            : QFileInfo(component.destination).absolutePath();
-        const QString mountPoint = mounts.forPath(checkPath).mountPoint;
-        if (mountPoint.isEmpty() || syncedMounts.contains(mountPoint))
-            continue;
-        syncedMounts.insert(mountPoint);
-        if (!fsutil::syncFilesystem(checkPath, &stateError)) {
-            return fail(QStringLiteral("Cannot sync destination: %1").arg(stateError));
+    {
+        MountTable live = MountTable::load(&stateError);
+        if (!live.isValid())
+            return fail(QStringLiteral("Cannot inspect current mounts: %1").arg(stateError));
+        QSet<QString> syncedMounts;
+        for (const Component &component : plan.components) {
+            if (component.skip || component.destination.isEmpty())
+                continue;
+            const QString checkPath = isDirectoryNoFollow(component.destination)
+                ? component.destination
+                : QFileInfo(component.destination).absolutePath();
+            const QString mountPoint = live.forPath(checkPath).mountPoint;
+            if (mountPoint.isEmpty()) {
+                return fail(QStringLiteral("Cannot determine destination mount for %1")
+                                .arg(checkPath));
+            }
+            if (syncedMounts.contains(mountPoint))
+                continue;
+            syncedMounts.insert(mountPoint);
+            if (!fsutil::syncFilesystem(checkPath, &stateError)) {
+                return fail(QStringLiteral("Cannot sync destination: %1").arg(stateError));
+            }
         }
     }
     notify(Phase::Syncing, QStringLiteral("Destination data is durable"), QString(), offset);
@@ -861,11 +1042,10 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         MountTable live = MountTable::load(&stateError);
         if (!live.isValid())
             return fail(QStringLiteral("Cannot inspect current mounts: %1").arg(stateError));
-        if (!MovePlanner::revalidateMountState(plan, live, &stateError))
+        if (!MovePlanner::revalidate(plan, live, &stateError)) {
             return fail(QStringLiteral("Commit preflight failed: %1").arg(stateError));
+        }
     }
-    if (!MovePlanner::revalidate(plan, mounts, &stateError))
-        return fail(QStringLiteral("Commit preflight failed: %1").arg(stateError));
 
     const Component *manifestComponent = plan.findComponent(ComponentKind::Manifest);
     if (!manifestComponent) {
