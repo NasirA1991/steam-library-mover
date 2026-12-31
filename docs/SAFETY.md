@@ -25,7 +25,7 @@ instances, including instances under different users, cannot modify libraries at
 ```
 Planned
   → copy game + prefix + shader/Workshop payload
-  → verify each component (full SHA-256 by default)
+  → sync each component before full SHA-256 verification (default)
   → sync destination filesystems
   → revalidate source manifest + library database + processes
   → write destination manifest atomically
@@ -41,6 +41,12 @@ types and sizes only, and cannot detect same-size corruption; the GUI and CLI la
 source manifest is removed only after the destination manifest is written and the library database
 is updated. Until that point the source installation remains valid.
 
+For full verification, the mover requests writeback on the destination filesystem before
+checking each copied, repaired or reused component. A reported sync error stops the move.
+The mover asks Linux to discard cached destination pages before reading the files. The
+filesystem may retain them, so a matching checksum cannot guarantee physical media readback.
+Both verification modes retain the final sync before committing the manifest.
+
 The executor also compares the bytes actually copied (or verified during a resume) with the planned
 component size. A size mismatch stops the move before the destination manifest or library database
 is written. Regular files are checked for identity and size before copying and for size and change
@@ -51,9 +57,12 @@ If the source changed, the mover preserves it and reports its location. The fing
 metadata, so it cannot catch every concurrent edit. Keep both libraries idle throughout the move.
 
 Before removing the source manifest, the mover reads both manifests and the updated database
-back from disk. Unexpected content stops cleanup. If source manifest removal fails, the mover
+back. Unexpected content stops cleanup. If source manifest removal fails, the mover
 tries to restore the original `libraryfolders.vdf` before removing the destination manifest.
 If restoration fails, both copies remain for recovery.
+
+After removing the source manifest, the mover syncs its parent directory. If that sync
+reports an error, the mover keeps the source payload and reports a cleanup warning.
 
 If cleanup fails after the source manifest is removed, the game is already registered and complete
 at the destination. Check for newer saves or other changes in the retained source files before
@@ -107,6 +116,8 @@ Rollback requires the original source manifest and checks any destination manife
 backup. Before removing a destination component, it checks that the source still has the planned
 byte count. The library database must match the backup or the exact result of applying this
 move to the backup. In the latter case, rollback restores the backup before removing any files.
+Rollback removes the destination manifest and syncs its parent directory before deleting
+destination payloads. A reported sync failure stops deletion and allows a retry.
 Unrelated database changes stop rollback. Preserve both copies and the journal for manual review
 if recovery reports a conflict. Open **Recovery → Open folder** to compare the journal and backup
 with the current manifest and `libraryfolders.vdf`. Restoring an old database over unrelated edits

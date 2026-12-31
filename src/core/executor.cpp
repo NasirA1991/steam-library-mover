@@ -626,13 +626,23 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                                                plan.options.fullVerify
                                                    ? QStringLiteral(" (full checksum)")
                                                    : QString());
+        // A writeback failure must stop the move, never enter the checksum
+        // mismatch path that discards and recopies an existing destination.
+        auto syncForVerification = [&] {
+            if (!plan.options.fullVerify)
+                return true;
+            const QString path = component.kind == ComponentKind::WorkshopManifest
+                ? QFileInfo(component.destination).absolutePath() : component.destination;
+            return fsutil::syncFilesystem(path, &stateError);
+        };
         auto verifyComponent = [&](QString *verifyError, QStringList *strayTemps = nullptr) -> bool {
             if (component.kind == ComponentKind::WorkshopManifest) {
                 const auto sourceData = fsutil::readFile(component.source, 32 * 1024 * 1024, verifyError);
                 if (!sourceData)
                     return false;
                 verifiedSourceBytes = static_cast<quint64>(sourceData->size());
-                const auto destData = fsutil::readFile(component.destination, 32 * 1024 * 1024, verifyError);
+                const auto destData = fsutil::readFile(component.destination, 32 * 1024 * 1024,
+                                                       verifyError, plan.options.fullVerify);
                 if (!destData)
                     return false;
                 if (*sourceData != *destData) {
@@ -710,6 +720,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             }
             if (!ownsDestination(journal, component, &stateError))
                 return fail(stateError);
+            if (!syncForVerification())
+                return fail(stateError);
             QString verifyError;
             QStringList strayTemps;
             if (verifyComponent(&verifyError, &strayTemps)) {
@@ -759,6 +771,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
             return fail(QStringLiteral("Copy failed: %1").arg(stateError));
         }
 
+        if (!syncForVerification())
+            return fail(stateError);
         setPhase(Phase::Verifying, verifyMessage);
         // Until hashing reports its first chunk, keep verification visually
         // indeterminate. Reusing the copy offset here would make the bar jump
@@ -787,6 +801,8 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                     return abortResult();
                 return fail(QStringLiteral("Copy failed during repair: %1").arg(stateError));
             }
+            if (!syncForVerification())
+                return fail(stateError);
             if (!verifyComponent(&stateError)) {
                 if (abortRequested())
                     return abortResult();

@@ -6,6 +6,7 @@
 #include "core/scanner.h"
 #include "test_helpers.h"
 #include <QtTest>
+#include <atomic>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -13,11 +14,13 @@
 using namespace slm;
 
 namespace {
-enum class Fault { None, Write, Hole };
+enum class Fault { None, Write, Hole, Sync };
 Fault fault;
 int injected;
 QString failSyncDir;
 QByteArray interruptPath;
+QString watchedDirectory;
+std::atomic_bool synced, advised, earlyAdvice;
 }
 
 // Force the copy path even on filesystems supporting reflinks.
@@ -71,9 +74,51 @@ extern "C" int __wrap_renameat2(int fromDir, const char *from, int toDir, const 
     return rc;
 }
 
+extern "C" int __real_syncfs(int);
+extern "C" int __wrap_syncfs(int fd)
+{
+    if (!watchedDirectory.isEmpty()
+        && QFile::symLinkTarget(QString("/proc/self/fd/%1").arg(fd)) == watchedDirectory) {
+        if (fault == Fault::Sync) {
+            ++injected;
+            errno = EIO;
+            return -1;
+        }
+        const int rc = __real_syncfs(fd);
+        synced = rc == 0;
+        return rc;
+    }
+    return __real_syncfs(fd);
+}
+
+extern "C" int __real_posix_fadvise(int, off_t, off_t, int);
+extern "C" int __wrap_posix_fadvise(int fd, off_t offset, off_t size, int advice)
+{
+    if (advice == POSIX_FADV_DONTNEED && !watchedDirectory.isEmpty()
+        && QFile::symLinkTarget(QString("/proc/self/fd/%1").arg(fd)) == watchedDirectory + "/game.dat") {
+        advised = true;
+        if (!synced)
+            earlyAdvice = true;
+    }
+    return __real_posix_fadvise(fd, offset, size, advice);
+}
+
 class TransferFaults : public QObject
 {
     Q_OBJECT
+
+    MountTable mounts;
+
+    MovePlan fixturePlan(QTemporaryDir &temp)
+    {
+        const auto root = testutil::makeFixtureSteam(temp);
+        qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+        qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
+        mounts = MountTable::load();
+        const auto scan = scanSteam({root, InstallKind::Native}, mounts);
+        return MovePlanner::plan(scan, 12345, temp.filePath("libraryB"), {}, mounts);
+    }
+
 private slots:
     void initTestCase()
     {
@@ -87,6 +132,41 @@ private slots:
         fault = Fault::None;
         injected = 0;
         failSyncDir.clear();
+        watchedDirectory.clear();
+        synced = advised = earlyAdvice = false;
+    }
+
+    void verificationBarrier_data()
+    {
+        QTest::addColumn<bool>("failSync");
+        QTest::newRow("successful-sync") << false;
+        QTest::newRow("writeback-error") << true;
+    }
+
+    void verificationBarrier()
+    {
+        QFETCH(bool, failSync);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto plan = fixturePlan(temp);
+        QVERIFY(!plan.hasBlocker());
+        const auto *game = plan.findComponent(ComponentKind::Game);
+        const auto *manifest = plan.findComponent(ComponentKind::Manifest);
+        QVERIFY(game && manifest);
+        watchedDirectory = game->destination;
+        if (failSync)
+            fault = Fault::Sync;
+        const auto result = MoveExecutor().execute(plan, mounts);
+        QCOMPARE(result.ok, !failSync);
+        QVERIFY(!earlyAdvice);
+        QCOMPARE(advised.load(), !failSync);
+        if (failSync) {
+            QCOMPARE(injected, 1);
+            QVERIFY(QFileInfo::exists(game->source));
+            QVERIFY(QFileInfo::exists(game->destination));
+            QVERIFY(QFileInfo::exists(manifest->source));
+            QVERIFY(!QFileInfo::exists(manifest->destination));
+        }
     }
 
     void publication_data()
@@ -104,12 +184,7 @@ private slots:
         QFETCH(bool, resume);
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
-        const auto root = testutil::makeFixtureSteam(temp);
-        qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
-        qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
-        const auto mounts = MountTable::load();
-        const auto scan = scanSteam({root, InstallKind::Native}, mounts);
-        const auto plan = MovePlanner::plan(scan, 12345, temp.filePath("libraryB"), {}, mounts);
+        const auto plan = fixturePlan(temp);
         QVERIFY(!plan.hasBlocker());
         const auto *game = plan.findComponent(ComponentKind::Game);
         const auto *manifest = plan.findComponent(ComponentKind::Manifest);
@@ -154,12 +229,7 @@ private slots:
         QFETCH(bool, rollback);
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
-        const auto root = testutil::makeFixtureSteam(temp);
-        qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
-        qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
-        const auto mounts = MountTable::load();
-        const auto scan = scanSteam({root, InstallKind::Native}, mounts);
-        const auto plan = MovePlanner::plan(scan, 12345, temp.filePath("libraryB"), {}, mounts);
+        const auto plan = fixturePlan(temp);
         QVERIFY(!plan.hasBlocker());
         const auto *game = plan.findComponent(ComponentKind::Game);
         const auto *manifest = plan.findComponent(ComponentKind::Manifest);

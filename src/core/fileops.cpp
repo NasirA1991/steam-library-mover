@@ -345,7 +345,8 @@ QString uniqueSuffix()
     return QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
 }
 
-std::optional<QByteArray> readFile(const QString &path, qint64 maxSize, QString *error)
+std::optional<QByteArray> readFile(const QString &path, qint64 maxSize, QString *error,
+                                   bool discardCache)
 {
     // An interrupted move may leave metadata paths pointing at special
     // files. Open nonblocking and inspect the actual descriptor before reading.
@@ -362,6 +363,8 @@ std::optional<QByteArray> readFile(const QString &path, qint64 maxSize, QString 
             *error = QStringLiteral("%1 is too large or is not a regular file").arg(path);
         return std::nullopt;
     }
+    if (discardCache)
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     QFile file;
     if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
         ::close(fd);

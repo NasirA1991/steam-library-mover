@@ -59,7 +59,7 @@ MoveExecutor::execute(plan, mounts, progress, cancel, pause, resumeJournal)
         │
         ├─ journal + log + backups
         ├─ copy game, prefix, shader, Workshop components
-        ├─ verify each component, then syncfs
+        ├─ sync before full verification, verify each component, then syncfs
         ├─ destination manifest (atomic)
         ├─ libraryfolders.vdf (atomic, backup)
         ├─ remove source manifest
@@ -122,14 +122,16 @@ and then fsyncs the parent directory. A backup is stored in the operation direct
 - Hardlinks inside the moved tree are recreated with `link()`. Hardlink groups are copied
   sequentially; independent files may use up to four copy workers on larger transfers.
 - Sparse files are copied by data extent using `SEEK_HOLE`/`SEEK_DATA` when supported, with a normal
-  copy fallback.
+  copy fallback only for unsupported extent queries. I/O errors stop the copy.
 - Normal and sparse copies compute a source SHA-256 while copying. Full verification reuses it only
   after checking source size, timestamps, inode and ctime; otherwise it hashes both sides. Reflinks,
   skipped files and hardlink duplicates have no copy-time hash and always fall back.
 - Verification compares types, path sets, sizes and symlink targets. Full mode hashes every file;
   up to four verification workers hash independent files concurrently, with serialized, monotonic
   progress.
-- `syncfs()` runs on every affected destination filesystem before the manifest switch.
+- Full mode syncs the destination filesystem before checking each component and requests
+  cache eviction with `POSIX_FADV_DONTNEED`. The kernel can ignore this hint.
+- Both modes run `syncfs()` on affected destination filesystems before the manifest switch.
 
 Deletion of source payloads is anchored at directory descriptors, opens children with `O_NOFOLLOW`,
 refuses to cross a filesystem boundary and never follows symlinks. A failed cleanup leaves the
@@ -145,8 +147,8 @@ verified destination components are reused, while incomplete or corrupt componen
 copied again. The original VDF and appmanifest backups are compared with the current files first, so
 a changed library database or game build cannot be resumed silently. After the manifest commit
 starts, resume is refused; rollback is allowed only while the source manifest still exists. Rollback
-removes destination components recorded in the journal, restores the VDF backup and deletes the
-destination manifest. Source data is never touched by rollback.
+restores the VDF backup if needed, removes the destination manifest, syncs its directory
+and then removes approved destination payloads. Source data is never touched by rollback.
 
 Finished journals are pruned to the 20 most recent entries; unfinished, failed and cancelled
 operations are retained until Recovery resumes, rolls back or forgets them.

@@ -507,7 +507,7 @@ bool destinationMatches(const FileEntry &entry, const struct stat &st)
 
 bool hashFile(const QString &path, QByteArray *result, QString *error,
               const CopyEngine::CancelFn &cancelled,
-              const std::function<void(qint64)> &progress = {})
+              const std::function<void(qint64)> &progress, bool discardCache = false)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -515,6 +515,9 @@ bool hashFile(const QString &path, QByteArray *result, QString *error,
             *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
         return false;
     }
+    // Best effort only. The filesystem may retain clean pages.
+    if (discardCache)
+        (void)::posix_fadvise(file.handle(), 0, 0, POSIX_FADV_DONTNEED);
     QCryptographicHash hash = makeSha256();
     while (!file.atEnd()) {
         if (cancelled && cancelled()) {
@@ -628,7 +631,7 @@ bool verifyHashedFile(const VerifyJob &job, VerifyProgressState &state,
     QByteArray destinationHash;
     if (job.hasCached) {
         state.cachedFiles.fetch_add(1, std::memory_order_relaxed);
-        if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress)) {
+        if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress, true)) {
             state.fail(hashError);
             return false;
         }
@@ -645,7 +648,7 @@ bool verifyHashedFile(const VerifyJob &job, VerifyProgressState &state,
         state.fail(hashError);
         return false;
     }
-    if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress)) {
+    if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress, true)) {
         state.fail(hashError);
         return false;
     }
