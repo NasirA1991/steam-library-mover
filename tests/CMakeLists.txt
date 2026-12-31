@@ -17,6 +17,7 @@ add_slm_test(tst_fileops)
 add_slm_test(tst_instance_lock)
 add_slm_test(tst_library)
 add_slm_test(tst_mover)
+target_link_options(tst_mover PRIVATE -Wl,--wrap=statvfs)
 add_slm_test(tst_transferfaults)
 target_link_options(tst_transferfaults PRIVATE
     -Wl,--wrap=ioctl,--wrap=pwrite,--wrap=lseek,--wrap=fsync

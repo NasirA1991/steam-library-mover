@@ -88,6 +88,7 @@ struct MountInfo
     bool hasOption(const QString &name) const;
     bool isWindowsCompatible() const;
     bool isNetwork() const;
+    bool isVolatile() const;
     bool isPosix() const;
     QString describe() const;
 };

@@ -24,13 +24,26 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <QScopeGuard>
 #include <QFile>
 
 using namespace slm;
 
+static bool simulateLowSpace = false;
+extern "C" int __real_statvfs(const char *, struct statvfs *);
+extern "C" int __wrap_statvfs(const char *path, struct statvfs *info)
+{
+    const int rc = __real_statvfs(path, info);
+    if (rc == 0 && simulateLowSpace)
+        info->f_bavail = (512 * 1024) / (info->f_frsize ? info->f_frsize : info->f_bsize);
+    return rc;
+}
+
 class MoverTest : public QObject
 {
     Q_OBJECT
+    QTemporaryDir mountFixture;
 private slots:
     void initTestCase();
     void sharedPrefixMove();
@@ -77,6 +90,10 @@ private slots:
     void cancellationInterruptsVerification();
     void ntfsInvalidNameBlocks();
     void ntfsAcknowledged();
+    void prefixValidatedAgainstResolvedFilesystem();
+    void prefixUnsupportedFileTypeBlocks();
+    void hardLinksOnFat32AndExfatBlockInTreeGroupsOnly_data();
+    void hardLinksOnFat32AndExfatBlockInTreeGroupsOnly();
     void unsupportedFileTypeBlocks();
     void pruneFinishedKeepsRecoverableOperations();
 };
@@ -86,6 +103,10 @@ void MoverTest::initTestCase()
     if (::geteuid() == 0)
         QSKIP("Move/rollback tests must run as a normal user");
     setProcessInspectorForTesting([](const QStringList &, const QStringList &) { return ProcessUsage{}; });
+    QVERIFY(mountFixture.isValid());
+    const auto mountPath = mountFixture.filePath("mountinfo");
+    QVERIFY(testutil::writeFile(mountPath, "36 35 98:0 / / rw - ext4 /dev/test rw\n"));
+    qputenv("SLM_MOUNTINFO_FILE", mountPath.toUtf8());
     // Keep all journal/log/backup data inside the test temporary directory.
     qputenv("SLM_STATE_DIR", QDir::tempPath().toUtf8() + "/slm-test-state-"
                                   + qgetenv("USER"));
@@ -1676,6 +1697,159 @@ void MoverTest::ntfsAcknowledged()
     Q_UNUSED(sourceLibrary);
 }
 
+void MoverTest::prefixValidatedAgainstResolvedFilesystem()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp, false);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+
+    // Source has its own real Linux compatdata with a Proton dosdevices colon
+    // symlink (valid on ext4, invalid on NTFS). Destination is synthetic ntfs3
+    // with compatdata symlinked to the Linux Steam root.
+    const QString sourcePrefix = sourceLibrary + QStringLiteral("/steamapps/compatdata/12345");
+    QVERIFY(QDir().mkpath(sourcePrefix + QStringLiteral("/pfx/dosdevices")));
+    QVERIFY(testutil::writeFile(sourcePrefix + QStringLiteral("/pfx/system.reg"), "prefix"));
+    QVERIFY(testutil::createSymlink(QStringLiteral("../drive_c"),
+                                    sourcePrefix + QStringLiteral("/pfx/dosdevices/c:")));
+    const QString sharedCompat = steamRoot + QStringLiteral("/steamapps/compatdata");
+    QVERIFY(QDir().mkpath(sharedCompat));
+    QVERIFY(testutil::createSymlink(sharedCompat,
+                                    destLibrary + QStringLiteral("/steamapps/compatdata")));
+
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, QStringLiteral("ntfs3"), FsClass::Ntfs);
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                ? QString()
+                                                : plan.blockers().first().code + QLatin1Char(':')
+                                                    + plan.blockers().first().detail));
+    const Component *prefix = plan.findComponent(ComponentKind::Prefix);
+    QVERIFY(prefix);
+    QVERIFY(!prefix->skip);
+    QCOMPARE(prefix->destination, sharedCompat + QStringLiteral("/12345"));
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(pathExistsNoFollow(sharedCompat + QStringLiteral("/12345/pfx/dosdevices/c:")));
+}
+
+void MoverTest::prefixUnsupportedFileTypeBlocks()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp, false);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+
+    const QString sourcePrefix = sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx");
+    QVERIFY(QDir().mkpath(sourcePrefix));
+    QVERIFY(testutil::writeFile(sourcePrefix + QStringLiteral("/system.reg"), "prefix"));
+    const QString fifo = sourcePrefix + QStringLiteral("/wine-ipc.fifo");
+    QCOMPARE(::mkfifo(QFile::encodeName(fifo).constData(), 0600), 0);
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, MoveOptions{}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(plan.hasBlocker());
+    QVERIFY(std::any_of(plan.issues.cbegin(), plan.issues.cend(), [](const Issue &issue) {
+        return issue.code == QStringLiteral("unsupported-file-type")
+            && issue.detail.contains(QStringLiteral("wine-ipc.fifo"));
+    }));
+}
+
+void MoverTest::hardLinksOnFat32AndExfatBlockInTreeGroupsOnly_data()
+{
+    QTest::addColumn<QString>("fsType");
+    QTest::addColumn<int>("fsClass");
+    QTest::addColumn<bool>("inTreeGroup");
+    QTest::addColumn<bool>("expectBlocked");
+
+    QTest::newRow("exfat-in-tree") << QStringLiteral("exfat") << static_cast<int>(FsClass::Exfat)
+                                   << true << true;
+    QTest::newRow("fat32-in-tree") << QStringLiteral("vfat") << static_cast<int>(FsClass::Fat32)
+                                   << true << true;
+    QTest::newRow("exfat-lone-outside") << QStringLiteral("exfat") << static_cast<int>(FsClass::Exfat)
+                                        << false << false;
+    QTest::newRow("fat32-lone-outside") << QStringLiteral("vfat") << static_cast<int>(FsClass::Fat32)
+                                        << false << false;
+    QTest::newRow("ntfs-in-tree") << QStringLiteral("ntfs3") << static_cast<int>(FsClass::Ntfs)
+                                  << true << false;
+}
+
+void MoverTest::hardLinksOnFat32AndExfatBlockInTreeGroupsOnly()
+{
+    QFETCH(QString, fsType);
+    QFETCH(int, fsClass);
+    QFETCH(bool, inTreeGroup);
+    QFETCH(bool, expectBlocked);
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const QString gameDir = sourceLibrary + QStringLiteral("/steamapps/common/Test Game");
+
+    if (inTreeGroup) {
+        const QString first = gameDir + QStringLiteral("/linked-a.bin");
+        const QString second = gameDir + QStringLiteral("/linked-b.bin");
+        QVERIFY(testutil::writeFile(first, "shared-data"));
+        QCOMPARE(::link(QFile::encodeName(first).constData(),
+                        QFile::encodeName(second).constData()),
+                 0);
+    } else {
+        const QString outside = temp.path() + QStringLiteral("/outside-shared.bin");
+        const QString loneInside = gameDir + QStringLiteral("/lone-linked.bin");
+        QVERIFY(testutil::writeFile(outside, "shared-outside"));
+        QCOMPARE(::link(QFile::encodeName(outside).constData(),
+                        QFile::encodeName(loneInside).constData()),
+                 0);
+    }
+
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, fsType, static_cast<FsClass>(fsClass));
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    const auto it = std::find_if(plan.issues.cbegin(), plan.issues.cend(), [](const Issue &issue) {
+        return issue.isBlocker() && issue.code == QStringLiteral("hardlinks-unsupported");
+    });
+    QCOMPARE(it != plan.issues.cend(), expectBlocked);
+    if (expectBlocked) {
+        QVERIFY(it->detail.contains(QStringLiteral("linked-a.bin"))
+                || it->detail.contains(QStringLiteral("linked-b.bin")));
+    } else {
+        QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                    ? QString()
+                                                    : plan.blockers().first().detail));
+    }
+}
+
 void MoverTest::cleanupJournalFailure_data()
 {
     QTest::addColumn<bool>("beforeCleanup");
@@ -1871,9 +2045,9 @@ void MoverTest::recoverySafety()
         QVERIFY(!executor.resumeOperation(journal, mounts).ok);
         QVERIFY(QFileInfo::exists(plan.game.manifestPath));
     } else if (scenario == "already-copied" || scenario == "still-needed") {
-        const auto low = MountTable::fromMounts({testutil::makeMount(
-            temp.path(), "ext4", FsClass::Posix, 512 * 1024)});
-        const auto resumed = executor.resumeOperation(journal, low);
+        simulateLowSpace = true;
+        const auto reset = qScopeGuard([] { simulateLowSpace = false; });
+        const auto resumed = executor.resumeOperation(journal, mounts);
         QCOMPARE(resumed.ok, scenario == "already-copied");
     } else {
         QCOMPARE(QFileInfo::exists(game->destination), !scenario.endsWith("unowned"));

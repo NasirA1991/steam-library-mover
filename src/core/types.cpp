@@ -26,6 +26,14 @@ bool MountInfo::isNetwork() const
     return fsClass == FsClass::Network;
 }
 
+bool MountInfo::isVolatile() const
+{
+    return fsType.compare(QStringLiteral("tmpfs"), Qt::CaseInsensitive) == 0
+        || fsType.compare(QStringLiteral("ramfs"), Qt::CaseInsensitive) == 0
+        || fsType.compare(QStringLiteral("overlay"), Qt::CaseInsensitive) == 0
+        || fsType.compare(QStringLiteral("aufs"), Qt::CaseInsensitive) == 0;
+}
+
 bool MountInfo::isPosix() const
 {
     return fsClass == FsClass::Posix;
