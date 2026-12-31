@@ -85,7 +85,11 @@ environment data. After a move finishes, operations in a final state (`done`,
 `done-with-warnings`, `rolled-back`) are pruned to the 20 most recent. Unfinished, failed and
 cancelled operations are kept until Recovery resumes, rolls back or forgets them.
 
-New journals record the device and inode of each destination component created by the operation.
+The mover creates a temporary sibling for each new destination component, records its device
+and inode in the journal, then renames it into place without overwriting an existing path.
+An interruption before publication can leave an empty `.slm-stage-*` directory or a temporary
+metadata file beside the intended destination. Recovery does not delete unverified siblings.
+Once the final name appears, recovery can check it against the recorded identity.
 Recovery refuses a missing ownership record, a replaced component or an unexpected entry in a
 partial tree. The mover recognizes temporary names scoped to that operation. Device identities
 can change after remounting. If recovery refuses a path, keep both copies and inspect the log.

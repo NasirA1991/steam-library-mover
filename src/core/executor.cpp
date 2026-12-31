@@ -419,32 +419,46 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
         }
         return true;
     };
-    auto recordCreated = [&](const Component &component, QString *error) {
-        const auto id = destinationId(component.destination);
-        if (!id.isEmpty()) {
-            auto created = journal.value(QStringLiteral("created")).toObject();
-            created.insert(component.destination, id);
-            journal.insert(QStringLiteral("created"), created);
-            if (writeJournal())
-                return true;
-        }
-        *error = QStringLiteral("Cannot record destination identity for %1").arg(component.destination);
-        return false;
-    };
-    // Publish metadata without overwriting a file that arrived after preflight.
-    auto createMetadata = [&](const Component &component, const QByteArray &data, QString *error) {
+    // Persist ownership before the final name can become visible. A crash
+    // on either side of rename leaves the destination absent or identifiable.
+    auto publish = [&](const Component &component, const QString &staged, QString *error) {
         const QString path = component.destination;
-        QTemporaryFile file(path + QStringLiteral(".slm-XXXXXX"));
-        if (!file.open() || file.write(data) != data.size() || !file.flush()
-            || ::fsync(file.handle()) != 0
-            || !renameExclusive(file.fileName(), path)) {
-            *error = QStringLiteral("Cannot create %1 without replacing existing data: %2")
-                         .arg(path, QString::fromLocal8Bit(::strerror(errno)));
+        const auto id = destinationId(staged);
+        auto created = journal.value(QStringLiteral("created")).toObject();
+        created.insert(path, id);
+        journal.insert(QStringLiteral("created"), created);
+        if (id.isEmpty() || !writeJournal()) {
+            *error = QStringLiteral("Cannot record destination identity for %1").arg(path);
             return false;
         }
-        file.setAutoRemove(false);
+        if (!renameExclusive(staged, path)) {
+            *error = QStringLiteral("Cannot create %1 without replacing existing data: %2")
+                         .arg(path, QString::fromLocal8Bit(::strerror(errno)));
+            created.remove(path);
+            journal.insert(QStringLiteral("created"), created);
+            writeJournal();
+            return false;
+        }
+        return ownsDestination(journal, component, error)
+            && fsutil::fsyncDir(QFileInfo(path).absolutePath(), error);
+    };
+    auto createMetadata = [&](const Component &component, const QByteArray &data, QString *error) {
+        QTemporaryFile file(component.destination + QStringLiteral(".slm-XXXXXX"));
+        if (!file.open() || file.write(data) != data.size() || !file.flush()) {
+            *error = QStringLiteral("Cannot stage %1: %2").arg(component.destination, file.errorString());
+            return false;
+        }
         ::fchmod(file.handle(), 0644);
-        return recordCreated(component, error) && fsutil::fsyncDir(QFileInfo(path).absolutePath(), error);
+        if (::fsync(file.handle()) != 0) {
+            *error = QStringLiteral("Cannot sync %1: %2")
+                         .arg(component.destination, QString::fromLocal8Bit(::strerror(errno)));
+            return false;
+        }
+        const QString staged = file.fileName();
+        if (!publish(component, staged, error))
+            return false;
+        file.setAutoRemove(false);
+        return true;
     };
     auto setPhase = [&](Phase phase, const QString &message) {
         journal.insert(QStringLiteral("phase"), phaseKey(phase));
@@ -665,13 +679,17 @@ MoveResult MoveExecutor::execute(const MovePlan &plan, const MountTable &mounts,
                 copiedBytes = data->size();
                 return createMetadata(component, *data, copyError);
             }
-            if (::mkdir(QFile::encodeName(component.destination).constData(), 0755) != 0) {
-                *copyError = QStringLiteral("Cannot exclusively create %1: %2")
+            const auto staged = joinPath(QFileInfo(component.destination).absolutePath(),
+                                         QStringLiteral(".slm-stage-") + fsutil::uniqueSuffix());
+            if (::mkdir(QFile::encodeName(staged).constData(), 0755) != 0) {
+                *copyError = QStringLiteral("Cannot stage %1: %2")
                                  .arg(component.destination, QString::fromLocal8Bit(::strerror(errno)));
                 return false;
             }
-            if (!recordCreated(component, copyError))
+            if (!publish(component, staged, copyError)) {
+                ::rmdir(QFile::encodeName(staged).constData());
                 return false;
+            }
             copiedBytes = 0;
             return CopyEngine::copyTree(
                 component.source, component.destination,

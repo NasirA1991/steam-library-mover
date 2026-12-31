@@ -8,6 +8,7 @@
 #include <QtTest>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 using namespace slm;
 
@@ -16,6 +17,7 @@ enum class Fault { None, Write, Hole };
 Fault fault;
 int injected;
 QString failSyncDir;
+QByteArray interruptPath;
 }
 
 // Force the copy path even on filesystems supporting reflinks.
@@ -59,6 +61,16 @@ extern "C" int __wrap_fsync(int fd)
     return __real_fsync(fd);
 }
 
+extern "C" int __real_renameat2(int, const char *, int, const char *, unsigned);
+extern "C" int __wrap_renameat2(int fromDir, const char *from, int toDir, const char *to,
+                                unsigned flags)
+{
+    const int rc = __real_renameat2(fromDir, from, toDir, to, flags);
+    if (rc == 0 && interruptPath == to)
+        _exit(77);
+    return rc;
+}
+
 class TransferFaults : public QObject
 {
     Q_OBJECT
@@ -75,6 +87,59 @@ private slots:
         fault = Fault::None;
         injected = 0;
         failSyncDir.clear();
+    }
+
+    void publication_data()
+    {
+        QTest::addColumn<bool>("metadata");
+        QTest::addColumn<bool>("resume");
+        QTest::newRow("resume-game") << false << true;
+        QTest::newRow("rollback-game") << false << false;
+        QTest::newRow("rollback-manifest") << true << false;
+    }
+
+    void publication()
+    {
+        QFETCH(bool, metadata);
+        QFETCH(bool, resume);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = testutil::makeFixtureSteam(temp);
+        qputenv("SLM_STATE_DIR", temp.filePath("state").toUtf8());
+        qputenv("SLM_MOUNTINFO_FILE", testutil::writeMountInfoFile(temp.path()).toUtf8());
+        const auto mounts = MountTable::load();
+        const auto scan = scanSteam({root, InstallKind::Native}, mounts);
+        const auto plan = MovePlanner::plan(scan, 12345, temp.filePath("libraryB"), {}, mounts);
+        QVERIFY(!plan.hasBlocker());
+        const auto *game = plan.findComponent(ComponentKind::Game);
+        const auto *manifest = plan.findComponent(ComponentKind::Manifest);
+        QVERIFY(game && manifest);
+        const auto pid = fork();
+        QVERIFY(pid >= 0);
+        if (!pid) {
+            interruptPath = QFile::encodeName((metadata ? manifest : game)->destination);
+            MoveExecutor().execute(plan, mounts);
+            _exit(1);
+        }
+        int status = 0;
+        QCOMPARE(waitpid(pid, &status, 0), pid);
+        QVERIFY(WIFEXITED(status));
+        QCOMPARE(WEXITSTATUS(status), 77);
+        const auto journals = MoveExecutor::unfinishedOperations();
+        QCOMPARE(journals.size(), 1);
+        QString error;
+        if (resume) {
+            const auto result = MoveExecutor().resumeOperation(journals.first(), mounts);
+            QVERIFY2(result.ok, qPrintable(result.error));
+            QVERIFY(QFileInfo::exists(game->destination + "/game.dat"));
+            QVERIFY(QFileInfo::exists(manifest->destination));
+        } else {
+            QVERIFY2(MoveExecutor::rollbackOperation(journals.first(), &error), qPrintable(error));
+            QVERIFY(QFileInfo::exists(game->source + "/game.dat"));
+            QVERIFY(QFileInfo::exists(manifest->source));
+            QVERIFY(!QFileInfo::exists(game->destination));
+            QVERIFY(!QFileInfo::exists(manifest->destination));
+        }
     }
 
     void manifestSync_data()
