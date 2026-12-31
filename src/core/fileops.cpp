@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <functional>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -124,54 +125,208 @@ bool ensureDir(const QString &path, QString *error)
 
 namespace {
 
-bool removeTreeFd(int fd, const QString &display, dev_t rootDevice, int depth, QString *error);
+bool isUserOwned(const struct stat &st)
+{
+    return st.st_uid == ::geteuid();
+}
 
-bool unlinkAtPath(int parentFd, const QByteArray &name, const QString &display, QString *error)
+bool makeOwnedDirAccessible(int dirFd, const struct stat &st, bool *modeChanged, mode_t *origMode)
+{
+    if (*modeChanged || !isUserOwned(st))
+        return false;
+    const mode_t current = st.st_mode & 07777;
+    const mode_t desired = current | S_IRUSR | S_IWUSR | S_IXUSR;
+    if (desired == current)
+        return false;
+    if (::fchmod(dirFd, desired) != 0)
+        return false;
+    *origMode = current;
+    *modeChanged = true;
+    return true;
+}
+
+bool unlinkAtPath(int parentFd, const QByteArray &name, const QString &display,
+                  const std::function<bool()> &ensureWritable, QString *error)
 {
     if (::unlinkat(parentFd, name.constData(), 0) == 0 || errno == ENOENT)
         return true;
+    if (errno == EACCES && ensureWritable && ensureWritable()) {
+        if (::unlinkat(parentFd, name.constData(), 0) == 0 || errno == ENOENT)
+            return true;
+    }
     if (error)
         *error = QStringLiteral("Cannot remove %1: %2").arg(display, errnoString());
     return false;
 }
 
-bool removeTreeFd(int fd, const QString &display, dev_t rootDevice, int depth, QString *error)
+bool openOwnedDirectory(int parentFd, const QByteArray &name, dev_t rootDevice, bool isRoot,
+                        int *outFd, struct stat *outStat, bool *modeChanged, mode_t *origMode,
+                        int *outErrno)
+{
+    *outFd = -1;
+    *modeChanged = false;
+    *origMode = 0;
+
+    int fd = ::openat(parentFd, name.constData(),
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES) {
+        // User-owned directories lacking read permission (e.g. 0000/0100)
+        // cannot be opened O_RDONLY. Anchor the directory inode with O_PATH and
+        // O_NOFOLLOW so symlinks are never followed, verify ownership and
+        // filesystem containment, grant owner rwx, then reopen.
+        const int pathFd = ::openat(parentFd, name.constData(),
+                                    O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (pathFd >= 0) {
+            struct stat pst {};
+            if (::fstat(pathFd, &pst) == 0 && S_ISDIR(pst.st_mode)
+                && isUserOwned(pst) && (isRoot || pst.st_dev == rootDevice)) {
+                const mode_t current = pst.st_mode & 07777;
+                const mode_t desired = current | S_IRUSR | S_IWUSR | S_IXUSR;
+                if (desired != current) {
+                    const QByteArray procFd =
+                        QByteArrayLiteral("/proc/self/fd/") + QByteArray::number(pathFd);
+                    if (::chmod(procFd.constData(), desired) == 0) {
+                        const int reopened = ::openat(parentFd, name.constData(),
+                                                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        struct stat rst {};
+                        if (reopened >= 0 && ::fstat(reopened, &rst) == 0
+                            && S_ISDIR(rst.st_mode) && rst.st_dev == pst.st_dev
+                            && rst.st_ino == pst.st_ino) {
+                            ::close(pathFd);
+                            *outFd = reopened;
+                            *outStat = rst;
+                            *origMode = current;
+                            *modeChanged = true;
+                            return true;
+                        }
+                        const int savedErrno = errno;
+                        if (reopened >= 0)
+                            ::close(reopened);
+                        (void)::chmod(procFd.constData(), current);
+                        ::close(pathFd);
+                        if (outErrno)
+                            *outErrno = savedErrno ? savedErrno : EACCES;
+                        return false;
+                    }
+                }
+            }
+            ::close(pathFd);
+        }
+        if (outErrno)
+            *outErrno = EACCES;
+        return false;
+    }
+    if (fd < 0) {
+        if (outErrno)
+            *outErrno = errno;
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        const int savedErrno = errno;
+        ::close(fd);
+        if (outErrno)
+            *outErrno = savedErrno;
+        return false;
+    }
+    *outFd = fd;
+    *outStat = st;
+    return true;
+}
+
+bool removeDirectoryEntry(int parentFd, const QByteArray &name, const QString &display,
+                          dev_t rootDevice, bool isRoot, int depth,
+                          const std::function<bool()> &ensureParentWritable, QString *error)
 {
     if (depth > 256) {
-        ::close(fd);
         if (error)
             *error = QStringLiteral("Directory tree is too deep at %1").arg(display);
+        return false;
+    }
+
+    int fd = -1;
+    struct stat dirSt {};
+    bool modeChanged = false;
+    mode_t origMode = 0;
+    int openErrno = 0;
+    if (!openOwnedDirectory(parentFd, name, rootDevice, isRoot, &fd, &dirSt,
+                            &modeChanged, &origMode, &openErrno)) {
+        if (openErrno == ENOENT)
+            return true;
+        if (openErrno == ELOOP || openErrno == ENOTDIR) {
+            // Symlink or regular file: unlink the entry itself, never its target.
+            return unlinkAtPath(parentFd, name, display, ensureParentWritable, error);
+        }
+        if (error) {
+            *error = QStringLiteral("Cannot open directory %1: %2")
+                         .arg(display, QString::fromLocal8Bit(::strerror(openErrno)));
+        }
+        return false;
+    }
+
+    if (isRoot) {
+        rootDevice = dirSt.st_dev;
+    } else if (dirSt.st_dev != rootDevice) {
+        if (modeChanged)
+            (void)::fchmod(fd, origMode);
+        ::close(fd);
+        if (error) {
+            *error = QStringLiteral("Refusing to remove %1 across a filesystem boundary")
+                         .arg(display);
+        }
         return false;
     }
 
     DIR *dir = ::fdopendir(fd);
     if (!dir) {
         const int savedErrno = errno;
+        if (modeChanged)
+            (void)::fchmod(fd, origMode);
         ::close(fd);
-        if (error)
+        if (error) {
             *error = QStringLiteral("Cannot open directory %1: %2")
                          .arg(display, QString::fromLocal8Bit(::strerror(savedErrno)));
+        }
         return false;
     }
     const int dirFd = ::dirfd(dir);
+    const auto ensureSelfWritable = [&]() -> bool {
+        return makeOwnedDirAccessible(dirFd, dirSt, &modeChanged, &origMode);
+    };
+
     bool ok = true;
     QString firstError;
 
-    while (const dirent *entry = ::readdir(dir)) {
-        const QByteArray name(entry->d_name);
-        if (name == "." || name == "..")
-            continue;
-        const QString childDisplay = display + QLatin1Char('/') + QFile::decodeName(name);
-        struct stat st {};
-        if (::fstatat(dirFd, name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT)
-                continue;
-            if (ok) {
+    for (;;) {
+        errno = 0;
+        const dirent *entry = ::readdir(dir);
+        if (!entry) {
+            if (errno != 0 && ok) {
                 ok = false;
-                firstError = QStringLiteral("Cannot inspect %1: %2")
-                                 .arg(childDisplay, errnoString());
+                firstError = QStringLiteral("Cannot enumerate directory %1: %2")
+                                 .arg(display, errnoString());
             }
+            break;
+        }
+        const QByteArray childName(entry->d_name);
+        if (childName == "." || childName == "..")
             continue;
+        const QString childDisplay = display + QLatin1Char('/') + QFile::decodeName(childName);
+        struct stat st {};
+        if (::fstatat(dirFd, childName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == EACCES && ensureSelfWritable()
+                && ::fstatat(dirFd, childName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                // Retry succeeded after granting owner rwx on this owned directory.
+            } else if (errno == ENOENT) {
+                continue;
+            } else {
+                if (ok) {
+                    ok = false;
+                    firstError = QStringLiteral("Cannot inspect %1: %2")
+                                     .arg(childDisplay, errnoString());
+                }
+                continue;
+            }
         }
 
         if (S_ISDIR(st.st_mode)) {
@@ -183,43 +338,37 @@ bool removeTreeFd(int fd, const QString &display, dev_t rootDevice, int depth, Q
                 }
                 continue;
             }
-            // O_NOFOLLOW makes a symlink swap fail instead of redirecting the
-            // recursive delete outside this directory.
-            const int childFd = ::openat(dirFd, name.constData(),
-                                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (childFd < 0) {
-                if (errno == ENOENT)
-                    continue;
-                if (errno == ELOOP || errno == ENOTDIR) {
-                    // The directory was replaced by a symlink or file after
-                    // fstatat(); unlink the entry itself, never its target.
-                    if (!unlinkAtPath(dirFd, name, childDisplay, &firstError))
-                        ok = false;
-                    continue;
-                }
-                if (ok) {
-                    ok = false;
-                    firstError = QStringLiteral("Cannot open directory %1: %2")
-                                     .arg(childDisplay, errnoString());
-                }
-                continue;
-            }
-            const bool childOk = removeTreeFd(childFd, childDisplay, rootDevice, depth + 1,
-                                              ok ? nullptr : &firstError);
-            if (!childOk) {
-                ok = false;
-                continue;
-            }
-            if (::unlinkat(dirFd, name.constData(), AT_REMOVEDIR) != 0 && errno != ENOENT) {
+            if ((dirSt.st_mode & S_IXUSR) == 0)
+                ensureSelfWritable();
+            QString childError;
+            if (!removeDirectoryEntry(dirFd, childName, childDisplay, rootDevice, false, depth + 1,
+                                      ensureSelfWritable, ok ? &childError : nullptr)) {
                 if (ok)
-                    firstError = QStringLiteral("Cannot remove directory %1: %2")
-                                     .arg(childDisplay, errnoString());
+                    firstError = childError;
                 ok = false;
             }
-        } else if (!unlinkAtPath(dirFd, name, childDisplay, ok ? nullptr : &firstError)) {
-            ok = false;
+        } else {
+            QString unlinkError;
+            if (!unlinkAtPath(dirFd, childName, childDisplay, ensureSelfWritable,
+                              ok ? &unlinkError : nullptr)) {
+                if (ok)
+                    firstError = unlinkError;
+                ok = false;
+            }
         }
     }
+
+    // Keep the original descriptor open until rmdir succeeds. Even if a
+    // concurrent rename moves the directory, restore permissions on that inode.
+    if (ok && ::unlinkat(parentFd, name.constData(), AT_REMOVEDIR) != 0 && errno != ENOENT) {
+        const bool retry = errno == EACCES && ensureParentWritable && ensureParentWritable();
+        if (!retry || (::unlinkat(parentFd, name.constData(), AT_REMOVEDIR) != 0 && errno != ENOENT)) {
+            ok = false;
+            firstError = QStringLiteral("Cannot remove directory %1: %2").arg(display, errnoString());
+        }
+    }
+    if (!ok && modeChanged && ::fchmod(dirFd, origMode) != 0)
+        firstError += QStringLiteral(" Could not restore permissions on %1: %2").arg(display, errnoString());
     ::closedir(dir);
     if (!ok && error)
         *error = firstError;
@@ -242,9 +391,8 @@ bool removeTree(const QString &path, QString *error)
     const QByteArray baseName = QFile::encodeName(base);
     const QByteArray parentEncoded = QFile::encodeName(parentPath);
 
-    // Anchor the whole operation at the parent descriptor. If the final path
-    // component is swapped for a symlink after this point, openat(O_NOFOLLOW)
-    // refuses to follow it and unlinkat only removes the entry itself.
+    // Anchor the whole operation at the parent descriptor. Never chmod
+    // parentFd: it is outside the owned tree being removed.
     const int parentFd = ::open(parentEncoded.constData(),
                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (parentFd < 0) {
@@ -255,59 +403,49 @@ bool removeTree(const QString &path, QString *error)
         return false;
     }
 
-    const int fd = ::openat(parentFd, baseName.constData(),
-                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
+    struct stat baseSt {};
+    if (::fstatat(parentFd, baseName.constData(), &baseSt, AT_SYMLINK_NOFOLLOW) != 0) {
         const int savedErrno = errno;
-        if (savedErrno == ENOENT) {
-            ::close(parentFd);
+        ::close(parentFd);
+        if (savedErrno == ENOENT)
             return true;
-        }
-        if (savedErrno == ELOOP || savedErrno == ENOTDIR) {
-            // A symlink or regular file: remove the entry, never its target.
-            const int rc = ::unlinkat(parentFd, baseName.constData(), 0);
-            const int unlinkErrno = errno;
-            ::close(parentFd);
-            if (rc == 0 || unlinkErrno == ENOENT)
-                return true;
-            if (error)
-                *error = QStringLiteral("Cannot remove %1: %2")
-                             .arg(path, QString::fromLocal8Bit(::strerror(unlinkErrno)));
-            return false;
-        }
-        ::close(parentFd);
-        if (error)
-            *error = QStringLiteral("Cannot open %1: %2")
-                         .arg(path, QString::fromLocal8Bit(::strerror(savedErrno)));
-        return false;
-    }
-
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-        const int savedErrno = errno;
-        ::close(fd);
-        ::close(parentFd);
-        if (error)
+        if (error) {
             *error = QStringLiteral("Cannot inspect %1: %2")
                          .arg(path, QString::fromLocal8Bit(::strerror(savedErrno)));
+        }
         return false;
     }
 
-    if (!removeTreeFd(fd, path, st.st_dev, 0, error)) {
+    if (!S_ISDIR(baseSt.st_mode)) {
+        // Symlink, regular file, or special file: remove only the entry itself.
+        const int rc = ::unlinkat(parentFd, baseName.constData(), 0);
+        const int unlinkErrno = errno;
         ::close(parentFd);
+        if (rc == 0 || unlinkErrno == ENOENT)
+            return true;
+        if (error) {
+            *error = QStringLiteral("Cannot remove %1: %2")
+                         .arg(path, QString::fromLocal8Bit(::strerror(unlinkErrno)));
+        }
         return false;
     }
 
-    const int rc = ::unlinkat(parentFd, baseName.constData(), AT_REMOVEDIR);
-    const int savedErrno = errno;
-    ::close(parentFd);
-    if (rc != 0 && savedErrno != ENOENT) {
-        if (error)
+    // Refuse early if the parent outside the owned tree is not writable so
+    // modes and contents inside the tree stay intact on failure.
+    if (::faccessat(parentFd, ".", W_OK | X_OK, AT_EACCESS) != 0
+        && (errno == EACCES || errno == EROFS)) {
+        const int savedErrno = errno;
+        ::close(parentFd);
+        if (error) {
             *error = QStringLiteral("Cannot remove directory %1: %2")
                          .arg(path, QString::fromLocal8Bit(::strerror(savedErrno)));
+        }
         return false;
     }
-    return true;
+
+    const bool ok = removeDirectoryEntry(parentFd, baseName, path, 0, true, 0, {}, error);
+    ::close(parentFd);
+    return ok;
 }
 
 std::optional<QByteArray> readSymlinkTarget(const QString &path, QString *error)

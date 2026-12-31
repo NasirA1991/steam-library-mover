@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "filetree.h"
 
-#include "fileops.h"
-
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
@@ -14,8 +12,10 @@
 
 #include <cerrno>
 #include <cstring>
+#include <optional>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -70,20 +70,47 @@ QString reservedDeviceReason(const QString &name)
     return {};
 }
 
-bool scanDirectory(const QString &absolutePath, const QString &relativePath, FileTree &tree,
-                   QSet<QString> &seenInodes, int depth, QString *error, const std::function<bool()> &cancel)
+std::optional<QByteArray> readSymlinkTargetAt(int dirFd, const QByteArray &name,
+                                              const QString &display, QString *error)
+{
+    QByteArray target(256, '\0');
+    for (;;) {
+        const ssize_t length =
+            ::readlinkat(dirFd, name.constData(), target.data(), target.size());
+        if (length < 0) {
+            if (error)
+                *error = QStringLiteral("Cannot read symlink %1: %2").arg(display, errnoString());
+            return std::nullopt;
+        }
+        if (length < target.size()) {
+            target.resize(static_cast<int>(length));
+            return target;
+        }
+        target.resize(target.size() * 2);
+    }
+}
+
+bool scanDirectory(int fd, const QString &absolutePath, const QString &relativePath, FileTree &tree,
+                   QSet<QString> &seenInodes, int depth, QString *error,
+                   const std::function<bool()> &cancel)
 {
     if (depth > 256) {
+        ::close(fd);
         if (error)
             *error = QStringLiteral("Directory tree is too deep at %1").arg(absolutePath);
         return false;
     }
-    DIR *dir = ::opendir(QFile::encodeName(absolutePath).constData());
+    DIR *dir = ::fdopendir(fd);
     if (!dir) {
-        if (error)
-            *error = QStringLiteral("Cannot open %1: %2").arg(absolutePath, errnoString());
+        const int savedErrno = errno;
+        ::close(fd);
+        if (error) {
+            *error = QStringLiteral("Cannot open %1: %2")
+                         .arg(absolutePath, QString::fromLocal8Bit(::strerror(savedErrno)));
+        }
         return false;
     }
+    const int dirFd = ::dirfd(dir);
 
     bool ok = true;
     for (;;) {
@@ -122,9 +149,17 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
             relativePath.isEmpty() ? name : relativePath + QLatin1Char('/') + name;
 
         struct stat st {};
-        if (::lstat(QFile::encodeName(childAbsolute).constData(), &st) != 0) {
+        if (::fstatat(dirFd, rawName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
             if (error)
                 *error = QStringLiteral("Cannot inspect %1: %2").arg(childAbsolute, errnoString());
+            ok = false;
+            break;
+        }
+        if (static_cast<quint64>(st.st_dev) != tree.rootDevice) {
+            if (error) {
+                *error = QStringLiteral("Refusing to scan %1 across a filesystem boundary")
+                             .arg(childAbsolute);
+            }
             ok = false;
             break;
         }
@@ -143,7 +178,7 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
         if (S_ISLNK(st.st_mode)) {
             fileEntry.type = FileEntryType::Symlink;
             QString linkError;
-            const auto target = fsutil::readSymlinkTarget(childAbsolute, &linkError);
+            const auto target = readSymlinkTargetAt(dirFd, rawName, childAbsolute, &linkError);
             if (!target) {
                 if (error)
                     *error = linkError;
@@ -165,10 +200,46 @@ bool scanDirectory(const QString &absolutePath, const QString &relativePath, Fil
         }
 
         if (S_ISDIR(st.st_mode)) {
+            const int childFd = ::openat(dirFd, rawName.constData(),
+                                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (childFd < 0) {
+                if (error)
+                    *error = QStringLiteral("Cannot open %1: %2").arg(childAbsolute, errnoString());
+                ok = false;
+                break;
+            }
+            struct stat childSt {};
+            if (::fstat(childFd, &childSt) != 0) {
+                const int savedErrno = errno;
+                ::close(childFd);
+                if (error) {
+                    *error = QStringLiteral("Cannot inspect %1: %2")
+                                 .arg(childAbsolute, QString::fromLocal8Bit(::strerror(savedErrno)));
+                }
+                ok = false;
+                break;
+            }
+            if (static_cast<quint64>(childSt.st_dev) != tree.rootDevice) {
+                ::close(childFd);
+                if (error) {
+                    *error = QStringLiteral("Refusing to scan %1 across a filesystem boundary")
+                                 .arg(childAbsolute);
+                }
+                ok = false;
+                break;
+            }
+            if (childSt.st_ino != st.st_ino) {
+                ::close(childFd);
+                if (error)
+                    *error = QStringLiteral("Directory changed while scanning %1").arg(childAbsolute);
+                ok = false;
+                break;
+            }
             fileEntry.type = FileEntryType::Directory;
             tree.directoryCount++;
             tree.entries.append(fileEntry);
-            if (!scanDirectory(childAbsolute, childRelative, tree, seenInodes, depth + 1, error, cancel)) {
+            if (!scanDirectory(childFd, childAbsolute, childRelative, tree, seenInodes, depth + 1,
+                               error, cancel)) {
                 ok = false;
                 break;
             }
@@ -242,20 +313,30 @@ FileTree FileTree::scan(const QString &rootPath, const std::function<bool()> &ca
     FileTree tree;
     tree.root = QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
 
-    struct stat st {};
-    if (::lstat(QFile::encodeName(tree.root).constData(), &st) != 0) {
-        tree.error = QStringLiteral("Cannot inspect %1: %2").arg(tree.root, errnoString());
+    const int rootFd = ::open(QFile::encodeName(tree.root).constData(),
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rootFd < 0) {
+        if (errno == ELOOP || errno == ENOTDIR) {
+            tree.error = QStringLiteral("Not a real directory (or is a symlink): %1").arg(tree.root);
+        } else {
+            tree.error = QStringLiteral("Cannot inspect %1: %2").arg(tree.root, errnoString());
+        }
         return tree;
     }
-    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        tree.error = QStringLiteral("Not a real directory (or is a symlink): %1").arg(tree.root);
+
+    struct stat st {};
+    if (::fstat(rootFd, &st) != 0) {
+        const int savedErrno = errno;
+        ::close(rootFd);
+        tree.error = QStringLiteral("Cannot inspect %1: %2")
+                         .arg(tree.root, QString::fromLocal8Bit(::strerror(savedErrno)));
         return tree;
     }
 
     QSet<QString> seenInodes;
-    tree.rootDevice = st.st_dev;
-    tree.rootInode = st.st_ino;
-    tree.ok = scanDirectory(tree.root, QString(), tree, seenInodes, 0, &tree.error, cancel);
+    tree.rootDevice = static_cast<quint64>(st.st_dev);
+    tree.rootInode = static_cast<quint64>(st.st_ino);
+    tree.ok = scanDirectory(rootFd, tree.root, QString(), tree, seenInodes, 0, &tree.error, cancel);
     return tree;
 }
 
