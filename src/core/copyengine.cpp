@@ -131,24 +131,25 @@ bool applyTimesAndMode(const QString &path, const FileEntry &entry, bool symlink
     return true;
 }
 
-bool copySparseExtents(int input, int output, quint64 size, const FileEntry &entry,
-                        const CopyEngine::ProgressFn &progress, qint64 baseBytes,
-                        const CopyEngine::CancelFn &cancelled, const CopyEngine::PauseFn &paused,
-                        std::vector<char> &buffer, QString *error, bool *supported,
-                        QCryptographicHash *hash)
+enum class SparseResult { Complete, Unsupported, Failed };
+
+SparseResult copySparseExtents(int input, int output, quint64 size, const FileEntry &entry,
+                               const CopyEngine::ProgressFn &progress, qint64 baseBytes,
+                               const CopyEngine::CancelFn &cancelled, const CopyEngine::PauseFn &paused,
+                               std::vector<char> &buffer, QString *error,
+                               QCryptographicHash *hash)
 {
-    *supported = false;
     off_t position = 0;
     while (position < static_cast<off_t>(size)) {
         if (cancelled && cancelled()) {
             if (error)
                 *error = QStringLiteral("Cancelled by user");
-            return false;
+            return SparseResult::Failed;
         }
         if (!waitWhilePaused(cancelled, paused)) {
             if (error)
                 *error = QStringLiteral("Cancelled by user");
-            return false;
+            return SparseResult::Failed;
         }
 
         errno = 0;
@@ -157,24 +158,19 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
             if (errno == ENXIO) {
                 if (hash)
                     addZeroBytes(hash, size - static_cast<quint64>(position));
-                *supported = true;
-                return true;
+                return SparseResult::Complete;
             }
-            if (errno == EINVAL) {
-                // The source filesystem does not expose holes. Fall back to a
-                // normal sequential copy.
-                return false;
-            }
+            if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)
+                return SparseResult::Unsupported;
             if (error)
                 *error = QStringLiteral("Cannot inspect sparse extents in %1: %2")
                              .arg(entry.relativePath, errnoString());
-            return false;
+            return SparseResult::Failed;
         }
         if (data >= static_cast<off_t>(size)) {
             if (hash)
                 addZeroBytes(hash, size - static_cast<quint64>(position));
-            *supported = true;
-            return true;
+            return SparseResult::Complete;
         }
         if (hash && data > position)
             addZeroBytes(hash, static_cast<quint64>(data - position));
@@ -182,12 +178,12 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
         errno = 0;
         off_t hole = ::lseek(input, data, SEEK_HOLE);
         if (hole < 0) {
-            if (errno == EINVAL)
-                return false;
+            if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)
+                return SparseResult::Unsupported;
             if (error)
                 *error = QStringLiteral("Cannot inspect sparse extents in %1: %2")
                              .arg(entry.relativePath, errnoString());
-            return false;
+            return SparseResult::Failed;
         }
         if (hole > static_cast<off_t>(size))
             hole = static_cast<off_t>(size);
@@ -197,12 +193,12 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
             if (cancelled && cancelled()) {
                 if (error)
                     *error = QStringLiteral("Cancelled by user");
-                return false;
+                return SparseResult::Failed;
             }
             if (!waitWhilePaused(cancelled, paused)) {
                 if (error)
                     *error = QStringLiteral("Cancelled by user");
-                return false;
+                return SparseResult::Failed;
             }
             const size_t wanted = std::min(buffer.size(), static_cast<size_t>(hole - cursor));
             const ssize_t read = ::pread(input, buffer.data(), wanted, cursor);
@@ -211,13 +207,13 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
                     continue;
                 if (error)
                     *error = QStringLiteral("Cannot read %1: %2").arg(entry.relativePath, errnoString());
-                return false;
+                return SparseResult::Failed;
             }
             if (read == 0) {
                 if (error)
                     *error = QStringLiteral("Unexpected end of file while copying %1")
                                  .arg(entry.relativePath);
-                return false;
+                return SparseResult::Failed;
             }
             if (hash)
                 hash->addData(QByteArrayView(buffer.data(), read));
@@ -227,26 +223,27 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
                 const ssize_t result = ::pwrite(output, buffer.data() + written,
                                                 static_cast<size_t>(read - written),
                                                 cursor + written);
-                if (result < 0) {
+                if (result <= 0) {
+                    if (result == 0)
+                        errno = EIO;
                     if (errno == EINTR)
                         continue;
                     if (error)
                         *error = QStringLiteral("Cannot write %1: %2")
                                      .arg(entry.relativePath, errnoString());
-                    return false;
+                    return SparseResult::Failed;
                 }
                 written += result;
             }
             cursor += read;
         }
         position = hole;
-        *supported = true;
         if (progress) {
             progress(static_cast<quint64>(baseBytes + static_cast<qint64>(position)),
                      entry.relativePath);
         }
     }
-    return true;
+    return SparseResult::Complete;
 }
 
 bool copyRegularFile(const QString &source, const QString &destination, const FileEntry &entry,
@@ -319,8 +316,11 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
         } else {
             // Not a reflink-capable destination. Make sure a failed ioctl did
             // not leave a partially-created extent before the normal copy loop.
-            (void)::ftruncate(output, 0);
-            (void)::lseek(output, 0, SEEK_SET);
+            if (::ftruncate(output, 0) != 0 || ::lseek(output, 0, SEEK_SET) != 0) {
+                if (error)
+                    *error = QStringLiteral("Cannot reset %1: %2").arg(temporary, errnoString());
+                ok = false;
+            }
         }
     } else {
         ok = false;
@@ -334,11 +334,10 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
             buffer.resize(static_cast<size_t>(kBufferSize));
         if (static_cast<quint64>(inputStat.st_blocks) * 512 < entry.size) {
             const qint64 baseBytes = *bytesCopied;
-            bool supported = false;
-            const bool copied = copySparseExtents(input, output, entry.size, entry, progress,
+            const auto copied = copySparseExtents(input, output, entry.size, entry, progress,
                                                   baseBytes, cancelled, paused, buffer, error,
-                                                  &supported, wantHash ? &sourceHash : nullptr);
-            if (copied && supported) {
+                                                  wantHash ? &sourceHash : nullptr);
+            if (copied == SparseResult::Complete) {
                 if (::ftruncate(output, static_cast<off_t>(entry.size)) != 0) {
                     if (error)
                         *error = QStringLiteral("Cannot size sparse destination %1: %2")
@@ -348,14 +347,16 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                     *bytesCopied += static_cast<qint64>(entry.size);
                     sparseCopied = true;
                 }
-            } else if (ok) {
-                // The sparse path did not complete (unsupported, or it failed
-                // partway after writing some extents). Remove whatever was
-                // written and reset the hash before falling back to a normal
-                // copy, otherwise the cached source hash would contain stale
-                // extents and full verification would fail on a correct copy.
-                (void)::ftruncate(output, 0);
-                (void)::lseek(output, 0, SEEK_SET);
+            } else if (copied == SparseResult::Failed) {
+                ok = false;
+            } else {
+                // Extent probes change the input offset, even with positional I/O.
+                if (::lseek(input, 0, SEEK_SET) != 0 || ::ftruncate(output, 0) != 0
+                    || ::lseek(output, 0, SEEK_SET) != 0) {
+                    if (error)
+                        *error = QStringLiteral("Cannot restart copy of %1: %2").arg(source, errnoString());
+                    ok = false;
+                }
                 sourceHash.reset();
             }
         }
@@ -413,6 +414,13 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                 progress(static_cast<quint64>(*bytesCopied), entry.relativePath);
             timer.restart();
         }
+    }
+
+    struct stat writtenStat {};
+    if (ok && (::fstat(output, &writtenStat) != 0 || writtenStat.st_size != inputStat.st_size)) {
+        if (error)
+            *error = QStringLiteral("Cannot confirm copied size for %1").arg(source);
+        ok = false;
     }
 
     struct stat sourceStat {};
