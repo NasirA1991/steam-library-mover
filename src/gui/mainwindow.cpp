@@ -842,11 +842,10 @@ void MainWindow::resetSizes()
 void MainWindow::applyCachedScan(const slm::SteamScan &scan)
 {
     m_scan = scan;
-    m_mounts = slm::MountTable::fromMounts(scan.mounts);
     m_scanIsCached = true;
     resetSizes();
     distinguishLibraries(m_scan);
-    m_model->setScan(m_scan);
+    m_model->setScan(m_scan, true);
     m_libraryFilter.clear();
     populateLibraries();
     populateDestinations();
@@ -866,7 +865,6 @@ void MainWindow::onScanReady(const slm::SteamScan &scan, const QString &error)
     }
     m_scan = scan;
     m_scanIsCached = false;
-    m_mounts = slm::MountTable::fromMounts(scan.mounts);
     QString cacheError;
     if (!slm::ScanCache::save(scan, &cacheError)) {
         // Cache is a startup convenience only; failure is not fatal.
@@ -931,16 +929,34 @@ void MainWindow::populateLibraries()
         }
         auto *item = new QListWidgetItem(ui::driveDisplayName(library));
         item->setData(Qt::UserRole, library.path);
-        item->setData(ui::SubtitleRole, QStringLiteral("%1 free · %2 · %3 %4")
-                          .arg(slm::formatBytes(library.mount.freeBytes), library.mount.fsType)
-                          .arg(count).arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games")));
-        const int usage = library.mount.totalBytes > 0
-            ? static_cast<int>(((library.mount.totalBytes - library.mount.freeBytes) * 100)
-                               / library.mount.totalBytes)
-            : -1;
-        item->setData(ui::UsagePercentRole, qBound(-1, usage, 100));
+        if (!ui::isLibraryAvailable(library)) {
+            item->setData(ui::SubtitleRole,
+                          QStringLiteral("Unavailable · %1 %2")
+                              .arg(count)
+                              .arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games")));
+            item->setData(ui::UsagePercentRole, -1);
+        } else if (m_scanIsCached) {
+            const QString fs = library.mount.fsType.isEmpty()
+                ? QString()
+                : QStringLiteral(" · %1").arg(library.mount.fsType);
+            item->setData(ui::SubtitleRole,
+                          QStringLiteral("Refreshing space…%1 · %2 %3")
+                              .arg(fs)
+                              .arg(count)
+                              .arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games")));
+            item->setData(ui::UsagePercentRole, -1);
+        } else {
+            item->setData(ui::SubtitleRole, QStringLiteral("%1 free · %2 · %3 %4")
+                              .arg(slm::formatBytes(library.mount.freeBytes), library.mount.fsType)
+                              .arg(count).arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games")));
+            const int usage = library.mount.totalBytes > 0
+                ? static_cast<int>(((library.mount.totalBytes - library.mount.freeBytes) * 100)
+                                   / library.mount.totalBytes)
+                : -1;
+            item->setData(ui::UsagePercentRole, qBound(-1, usage, 100));
+        }
         item->setIcon(ui::driveIcon(library));
-        item->setToolTip(ui::driveTooltip(library));
+        item->setToolTip(ui::driveTooltip(library, !m_scanIsCached));
         item->setSizeHint(QSize(0, 70));
         m_libraryList->addItem(item);
     }
@@ -955,12 +971,17 @@ void MainWindow::populateDestinations()
     m_destination->clear();
     m_destination->addItem(QStringLiteral("Choose destination…"), QString());
     for (const slm::Library &library : m_scan.libraries) {
-        const QString label = QStringLiteral("%1 — %2")
-                                  .arg(ui::driveDisplayName(library),
-                                       library.mount.fsType.isEmpty() ? QStringLiteral("?")
-                                                                      : library.mount.fsType.toUpper());
+        const QString label = !ui::isLibraryAvailable(library)
+            ? QStringLiteral("%1 — unavailable").arg(ui::driveDisplayName(library))
+            : m_scanIsCached
+                ? QStringLiteral("%1 — refreshing…").arg(ui::driveDisplayName(library))
+                : QStringLiteral("%1 — %2")
+                      .arg(ui::driveDisplayName(library),
+                           library.mount.fsType.isEmpty() ? QStringLiteral("?")
+                                                          : library.mount.fsType.toUpper());
         m_destination->addItem(ui::driveIcon(library), label, library.path);
-        m_destination->setItemData(m_destination->count() - 1, ui::driveTooltip(library),
+        m_destination->setItemData(m_destination->count() - 1,
+                                   ui::driveTooltip(library, !m_scanIsCached),
                                    Qt::ToolTipRole);
     }
     if (!previous.isEmpty()) {
@@ -999,7 +1020,16 @@ void MainWindow::updateDestinationProjections()
         QString label = ui::driveDisplayName(*library);
         bool blocked = false;
         QString reason;
-        if (selectedLibraries.contains(slm::canonicalOrAbsolute(library->path))) {
+        if (!ui::isLibraryAvailable(*library)) {
+            blocked = true;
+            label += QStringLiteral(" · unavailable");
+            reason = QStringLiteral("This Steam library is not available (path or steamapps "
+                                    "directory is missing). Mount the drive, then rescan.");
+        } else if (m_scanIsCached) {
+            blocked = true;
+            label += QStringLiteral(" · refreshing…");
+            reason = QStringLiteral("Refreshing drive mounts and free space in background…");
+        } else if (selectedLibraries.contains(slm::canonicalOrAbsolute(library->path))) {
             blocked = true;
             label += QStringLiteral(" · current library");
             reason = QStringLiteral("This is the source library of at least one selected game.");
@@ -1013,10 +1043,10 @@ void MainWindow::updateDestinationProjections()
             label += QStringLiteral(" — %1 free").arg(slm::formatBytes(library->mount.freeBytes));
         }
         m_destination->setItemText(i, label);
-        QString tooltip = ui::driveTooltip(*library);
+        QString tooltip = ui::driveTooltip(*library, !m_scanIsCached);
         if (!reason.isEmpty())
             tooltip += QStringLiteral("\n\n%1").arg(reason);
-        if (payload > 0) {
+        if (payload > 0 && ui::isLibraryAvailable(*library) && !m_scanIsCached) {
             tooltip += QStringLiteral("\nPayload to copy: %1. Review checks additional space for "
                                       "prefixes, shader caches and Workshop files.")
                            .arg(slm::formatBytes(payload));
@@ -1033,9 +1063,13 @@ void MainWindow::updateDestinationProjections()
     }
     if (m_destination->currentIndex() > 0) {
         const QModelIndex current = m_destination->model()->index(m_destination->currentIndex(), 0);
-        // Keep an over-capacity destination visible so the user can see the shortfall.
+        const slm::Library *currentLibrary = libraryFor(selectedDestination());
+        const bool unavailable = currentLibrary && !ui::isLibraryAvailable(*currentLibrary);
+        // Keep an over-capacity destination visible so the user can see the shortfall,
+        // but reset if the destination is unavailable or is a source library.
         if (!(current.flags() & Qt::ItemIsEnabled)
-            && selectedLibraries.contains(slm::canonicalOrAbsolute(selectedDestination()))) {
+            && (unavailable || m_scanIsCached
+                || selectedLibraries.contains(slm::canonicalOrAbsolute(selectedDestination())))) {
             const QSignalBlocker blocker(m_destination);
             m_destination->setCurrentIndex(0);
         }
@@ -1117,6 +1151,9 @@ void MainWindow::showGameContextMenu(const QPoint &pos)
         if (path.isEmpty())
             continue;
         if (slm::canonicalOrAbsolute(path) == slm::canonicalOrAbsolute(library->path))
+            continue;
+        const slm::Library *destLib = libraryFor(path);
+        if (!destLib || !ui::isLibraryAvailable(*destLib))
             continue;
         anyDestination = true;
         QAction *action = moveMenu->addAction(m_destination->itemText(i));
@@ -1304,6 +1341,14 @@ void MainWindow::onGamesDroppedOnLibrary(const QString &libraryPath,
 {
     if (libraryPath.isEmpty() || appIds.isEmpty())
         return;
+    if (const slm::Library *target = libraryFor(libraryPath);
+        target && !ui::isLibraryAvailable(*target)) {
+        QMessageBox::warning(this, QStringLiteral("Destination unavailable"),
+                             QStringLiteral("The destination Steam library (%1) is not available. "
+                                            "Mount the drive, then rescan.")
+                                 .arg(ui::driveDisplayName(*target)));
+        return;
+    }
     selectGamesByIds(appIds);
     const int index = m_destination->findData(libraryPath);
     if (index >= 0)
@@ -1395,26 +1440,60 @@ void MainWindow::updateDetails()
                     if (!largest || candidate.sizeOnDisk > largest->sizeOnDisk)
                         largest = &candidate;
                 }
-                html = QStringLiteral("<b>%1</b> <span style='color:%2'>· %3 · %4 free · "
-                                      "%5 game%6</span><br>")
-                           .arg(ui::driveDisplayName(*library).toHtmlEscaped(), muted,
-                                library->mount.fsType.toHtmlEscaped(),
-                                slm::formatBytes(library->mount.freeBytes))
-                           .arg(count)
-                           .arg(count == 1 ? QString() : QStringLiteral("s"));
-                html += QStringLiteral("Installed: <b>%1</b>")
-                            .arg(slm::formatBytes(total));
-                if (largest) {
-                    html += QStringLiteral(" &nbsp; Largest: <b>%1</b> (%2)")
-                                .arg(largest->name.toHtmlEscaped(),
-                                     slm::formatBytes(largest->sizeOnDisk));
+                if (!ui::isLibraryAvailable(*library)) {
+                    html = QStringLiteral("<b>%1</b> <span style='color:%2'>· unavailable · "
+                                          "%3 game%4</span><br>")
+                               .arg(ui::driveDisplayName(*library).toHtmlEscaped(), muted)
+                               .arg(count)
+                               .arg(count == 1 ? QString() : QStringLiteral("s"));
+                    html += QStringLiteral("Library path or steamapps directory is missing. "
+                                           "Mount the drive, then rescan.<br><br>");
+                    summary = QStringLiteral("%1 · unavailable · %2 %3")
+                                  .arg(ui::driveDisplayName(*library))
+                                  .arg(count)
+                                  .arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games"));
+                } else if (m_scanIsCached) {
+                    html = QStringLiteral("<b>%1</b> <span style='color:%2'>· %3 · refreshing "
+                                          "space… · %4 game%5</span><br>")
+                               .arg(ui::driveDisplayName(*library).toHtmlEscaped(), muted,
+                                    library->mount.fsType.toHtmlEscaped())
+                               .arg(count)
+                               .arg(count == 1 ? QString() : QStringLiteral("s"));
+                    html += QStringLiteral("Installed: <b>%1</b>")
+                                .arg(slm::formatBytes(total));
+                    if (largest) {
+                        html += QStringLiteral(" &nbsp; Largest: <b>%1</b> (%2)")
+                                    .arg(largest->name.toHtmlEscaped(),
+                                         slm::formatBytes(largest->sizeOnDisk));
+                    }
+                    html += QStringLiteral("<br>%1<br><br>")
+                                .arg(compatDataDescription(*library).toHtmlEscaped());
+                    summary = QStringLiteral("%1 · %2 %3 · refreshing space…")
+                                  .arg(ui::driveDisplayName(*library))
+                                  .arg(count)
+                                  .arg(count == 1 ? QStringLiteral("game") : QStringLiteral("games"));
+                } else {
+                    html = QStringLiteral("<b>%1</b> <span style='color:%2'>· %3 · %4 free · "
+                                          "%5 game%6</span><br>")
+                               .arg(ui::driveDisplayName(*library).toHtmlEscaped(), muted,
+                                    library->mount.fsType.toHtmlEscaped(),
+                                    slm::formatBytes(library->mount.freeBytes))
+                               .arg(count)
+                               .arg(count == 1 ? QString() : QStringLiteral("s"));
+                    html += QStringLiteral("Installed: <b>%1</b>")
+                                .arg(slm::formatBytes(total));
+                    if (largest) {
+                        html += QStringLiteral(" &nbsp; Largest: <b>%1</b> (%2)")
+                                    .arg(largest->name.toHtmlEscaped(),
+                                         slm::formatBytes(largest->sizeOnDisk));
+                    }
+                    html += QStringLiteral("<br>%1<br><br>")
+                                .arg(compatDataDescription(*library).toHtmlEscaped());
+                    summary = QStringLiteral("%1 · %2 games · %3 free")
+                                  .arg(ui::driveDisplayName(*library))
+                                  .arg(count)
+                                  .arg(slm::formatBytes(library->mount.freeBytes));
                 }
-                html += QStringLiteral("<br>%1<br><br>")
-                            .arg(compatDataDescription(*library).toHtmlEscaped());
-                summary = QStringLiteral("%1 · %2 games · %3 free")
-                              .arg(ui::driveDisplayName(*library))
-                              .arg(count)
-                              .arg(slm::formatBytes(library->mount.freeBytes));
             }
         }
         if (html.isEmpty()) {
@@ -1455,11 +1534,18 @@ void MainWindow::updateDetails()
         html += QStringLiteral("Drive: <b>%1</b> <span style='color:%3'>%2</span><br>")
                     .arg(ui::driveDisplayName(*library).toHtmlEscaped(),
                          library->rawPath.toHtmlEscaped(), muted);
-        html += QStringLiteral("Filesystem: %1 (%2) &nbsp; free: %3<br>")
-                    .arg(library->mount.fsType,
-                         library->mount.readOnly ? QStringLiteral("read-only")
-                                                 : QStringLiteral("read-write"),
-                         slm::formatBytes(library->mount.freeBytes));
+        if (!ui::isLibraryAvailable(*library)) {
+            html += QStringLiteral("Filesystem: unavailable (library path or steamapps missing)<br>");
+        } else if (m_scanIsCached) {
+            html += QStringLiteral("Filesystem: %1 (refreshing space…)<br>")
+                        .arg(library->mount.fsType.toHtmlEscaped());
+        } else {
+            html += QStringLiteral("Filesystem: %1 (%2) &nbsp; free: %3<br>")
+                        .arg(library->mount.fsType,
+                             library->mount.readOnly ? QStringLiteral("read-only")
+                                                     : QStringLiteral("read-write"),
+                             slm::formatBytes(library->mount.freeBytes));
+        }
         html += QStringLiteral("compatdata: %1<br>").arg(compatDataDescription(*library).toHtmlEscaped());
     } else {
         html += QStringLiteral("Library: %1<br>").arg(game->libraryPath.toHtmlEscaped());
@@ -1575,6 +1661,10 @@ QString MainWindow::reviewBlockReason() const
         const slm::Game *game = m_scan.findGame(appId);
         if (!game)
             continue;
+        if (const slm::Library *sourceLib = libraryFor(game->libraryPath);
+            sourceLib && !ui::isLibraryAvailable(*sourceLib)) {
+            return QStringLiteral("The source library of %1 is not available.").arg(game->name);
+        }
         if (slm::canonicalOrAbsolute(game->libraryPath)
             == slm::canonicalOrAbsolute(destination)) {
             return QStringLiteral("The destination is the current library of %1.")
@@ -1582,6 +1672,10 @@ QString MainWindow::reviewBlockReason() const
         }
     }
     if (const slm::Library *library = libraryFor(destination)) {
+        if (!ui::isLibraryAvailable(*library)) {
+            return QStringLiteral("The destination library is not available. Mount the drive, "
+                                  "then rescan.");
+        }
         const quint64 payload = selectedPayloadBytes();
         if (payload > library->mount.freeBytes) {
             return QStringLiteral("Not enough free space: %1 needed, %2 available.")
@@ -1637,9 +1731,16 @@ void MainWindow::updateSummary()
     }
     m_sourceSummary->setToolTip(m_sourceSummary->text());
     const slm::Library *destinationLibrary = libraryFor(selectedDestination());
-    m_capacity->setVisible(destinationLibrary && destinationLibrary->mount.totalBytes > 0);
+    const bool destAvailable = destinationLibrary && ui::isLibraryAvailable(*destinationLibrary);
+    m_capacity->setVisible(destAvailable && !m_scanIsCached
+                           && destinationLibrary->mount.totalBytes > 0);
     if (!destinationLibrary) {
-        m_projectionLabel->setText(QStringLiteral("No drive selected"));
+        m_projectionLabel->setText(m_scanIsCached ? QStringLiteral("Refreshing drive space…")
+                                                  : QStringLiteral("No drive selected"));
+    } else if (!destAvailable) {
+        m_projectionLabel->setText(QStringLiteral("Drive unavailable"));
+    } else if (m_scanIsCached) {
+        m_projectionLabel->setText(QStringLiteral("Refreshing drive space…"));
     } else {
         // Even a same-volume transfer copies before removing the original.
         const auto &mount = destinationLibrary->mount;
@@ -1672,12 +1773,20 @@ void MainWindow::updateSummary()
     if (!sources.isEmpty())
         details << QStringLiteral("Source libraries: %1").arg(sources.join(QStringLiteral(", ")));
     if (destinationLibrary) {
-        details << QStringLiteral("Destination: %1 (%2 free)")
-                       .arg(ui::driveDisplayName(*destinationLibrary),
-                            slm::formatBytes(destinationLibrary->mount.freeBytes));
-        details << m_projectionLabel->text();
-        details << QStringLiteral("Payload only. Review checks prefixes, shader caches and Workshop "
-                                  "files. Same-drive copies need space until the source is cleaned up.");
+        if (destAvailable && !m_scanIsCached) {
+            details << QStringLiteral("Destination: %1 (%2 free)")
+                           .arg(ui::driveDisplayName(*destinationLibrary),
+                                slm::formatBytes(destinationLibrary->mount.freeBytes));
+            details << m_projectionLabel->text();
+            details << QStringLiteral("Payload only. Review checks prefixes, shader caches and Workshop "
+                                      "files. Same-drive copies need space until the source is cleaned up.");
+        } else if (destAvailable) {
+            details << QStringLiteral("Destination: %1 (refreshing drive space…)")
+                           .arg(ui::driveDisplayName(*destinationLibrary));
+        } else {
+            details << QStringLiteral("Destination: %1 (unavailable)")
+                           .arg(ui::driveDisplayName(*destinationLibrary));
+        }
     }
     const QString blockReason = reviewBlockReason();
     m_reviewButton->setEnabled(blockReason.isEmpty());
@@ -1889,6 +1998,13 @@ void MainWindow::reviewMove()
                                  QStringLiteral("No destination Steam library is available."));
         return;
     }
+    if (const slm::Library *destLib = libraryFor(destination);
+        !destLib || !ui::isLibraryAvailable(*destLib)) {
+        QMessageBox::warning(this, QStringLiteral("Destination unavailable"),
+                             QStringLiteral("The destination Steam library is not available. "
+                                            "Mount the drive, then rescan."));
+        return;
+    }
     if (m_steamRunning) {
         QMessageBox::warning(this, QStringLiteral("Steam is running"),
                              QStringLiteral("Quit Steam completely before moving games."));
@@ -1985,7 +2101,14 @@ void MainWindow::onPlanReady(const slm::MovePlan &plan, const QString &error)
     }
 
     m_batchPlans.append(plan);
-    if (!plan.hasBlocker()) {
+    bool hasNonAckBlocker = false;
+    for (const slm::Issue &issue : plan.issues) {
+        if (issue.isBlocker() && issue.code != QStringLiteral("windows-filesystem-ack")) {
+            hasNonAckBlocker = true;
+            break;
+        }
+    }
+    if (!hasNonAckBlocker) {
         for (auto it = plan.requiredPerMount.constBegin();
              it != plan.requiredPerMount.constEnd(); ++it)
             m_batchReserved[it.key()] += it.value();
@@ -2104,7 +2227,7 @@ void MainWindow::startNextMove()
         plan.game.artworkPath);
 
     m_commitStarted = false;
-    auto *thread = new MoveThread(plan, m_mounts, this);
+    auto *thread = new MoveThread(plan, this);
     m_moveThread = thread;
     connect(thread, &MoveThread::progressChanged, this, &MainWindow::onMoveProgress);
     connect(thread, &MoveThread::moveFinished, this, &MainWindow::onMoveFinished);
@@ -2716,9 +2839,13 @@ void MainWindow::showDoctor()
         auto *libraryItem = new QTableWidgetItem(library.rawPath);
         libraryItem->setToolTip(library.rawPath);
         table->setItem(row, 0, libraryItem);
-        table->setItem(row, 1, new QTableWidgetItem(library.mount.fsType));
-        auto *compatItem = new QTableWidgetItem(compatDataDoctorCell(library));
-        compatItem->setToolTip(compatDataDescription(library));
+        const bool available = ui::isLibraryAvailable(library);
+        table->setItem(row, 1, new QTableWidgetItem(available ? library.mount.fsType
+                                                              : QStringLiteral("unavailable")));
+        auto *compatItem = new QTableWidgetItem(available ? compatDataDoctorCell(library)
+                                                          : QStringLiteral("unavailable"));
+        compatItem->setToolTip(available ? compatDataDescription(library)
+                                         : QStringLiteral("Library path or steamapps is missing"));
         table->setItem(row, 2, compatItem);
         auto *writableItem = new QTableWidgetItem(library.writeAccess ? QStringLiteral("yes")
                                                                       : QStringLiteral("no"));
@@ -2750,6 +2877,12 @@ void MainWindow::showDoctor()
             return;
         }
         const slm::Library &library = m_scan.libraries.at(row);
+        if (!ui::isLibraryAvailable(library)) {
+            QMessageBox::information(
+                &dialog, QStringLiteral("NTFS Doctor"),
+                QStringLiteral("This library is not available. Mount the drive and rescan first."));
+            return;
+        }
         if (!library.mount.isWindowsCompatible()) {
             QMessageBox::information(
                 &dialog, QStringLiteral("NTFS Doctor"),
@@ -2779,7 +2912,12 @@ void MainWindow::showDoctor()
             return;
         }
         QString error;
-        if (!slm::NtfsDoctor::fixCompatData(library, target, m_mounts, true, &error)) {
+        const slm::MountTable liveMounts = slm::MountTable::load(&error);
+        if (!liveMounts.isValid()) {
+            QMessageBox::critical(&dialog, QStringLiteral("Could not inspect mounts"), error);
+            return;
+        }
+        if (!slm::NtfsDoctor::fixCompatData(library, target, liveMounts, true, &error)) {
             QMessageBox::critical(&dialog, QStringLiteral("Could not fix compatdata"), error);
             return;
         }
@@ -3157,6 +3295,17 @@ void MainWindow::showAbout()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    handleCloseRequest(event, qApp->isSavingSession());
+}
+
+void MainWindow::handleCloseRequest(QCloseEvent *event, bool savingSession)
+{
+    // A session shutdown cannot safely wait in a nested confirmation dialog.
+    // Leave active work intact when declining the session close.
+    if (savingSession && (m_moveThread || m_recoveryThread)) {
+        event->ignore();
+        return;
+    }
     if (m_closePrompt) {
         event->ignore();
         return;
@@ -3197,7 +3346,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
         pending = pending || worker->isRunning();
     // Ignoring a session close for a background scan can veto desktop logout.
     // The destructor still joins the interrupted workers on session exit.
-    if (pending && !(qApp->isSavingSession() && !m_moveThread && !m_recoveryThread)) {
+    if (pending && !savingSession) {
         event->ignore();
         setEnabled(false);
         m_headingSubtitle->setText(QStringLiteral("Closing safely…"));

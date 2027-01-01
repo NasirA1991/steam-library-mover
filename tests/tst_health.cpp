@@ -24,6 +24,8 @@ private slots:
     void initTestCase();
     void scanFindsStaleState();
     void quarantineMovesLockAndTemp();
+    void scanHandlesUnavailableLibraryWithEmptyMount();
+    void quarantineRejectsActivePrefix();
 };
 
 void HealthTest::initTestCase()
@@ -120,6 +122,78 @@ void HealthTest::quarantineMovesLockAndTemp()
             || finding.kind == HealthKind::StaleLockFile)
             QVERIFY(!finding.path.endsWith(QStringLiteral("appmanifest_12345.acf.old.tmp")));
     }
+}
+
+void HealthTest::scanHandlesUnavailableLibraryWithEmptyMount()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString missingLib = temp.path() + QStringLiteral("/unmounted");
+    const QString source = temp.path() + QStringLiteral("/libraryA");
+    QVERIFY(testutil::writeFile(
+        steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf"),
+        testutil::libraryFoldersText(steamRoot, {{source, {12345}}, {missingLib, {99999}}}).toUtf8()));
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    // Simulate SLM-026 library.cpp behavior explicitly so this holds regardless of merge order.
+    for (Library &library : scan.libraries) {
+        if (library.path == canonicalOrAbsolute(missingLib))
+            library.mount = MountInfo{};
+    }
+
+    const QVector<HealthFinding> findings = LibraryHealth::scan(scan, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    bool sawUnavailable = false;
+    for (const HealthFinding &finding : findings) {
+        if (finding.libraryPath == missingLib) {
+            if (finding.kind == HealthKind::MissingGamePayload)
+                sawUnavailable = true;
+            QVERIFY(finding.kind != HealthKind::BrokenCompatData);
+            QVERIFY(finding.kind != HealthKind::CompatDataOnWindowsFs);
+        }
+    }
+    QVERIFY(sawUnavailable);
+}
+
+void HealthTest::quarantineRejectsActivePrefix()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString lock = temp.path() + QStringLiteral("/libraryA/steamapps/common/Test Game/game.lock");
+    QVERIFY(testutil::writeFile(lock, QByteArray("lock")));
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    const QVector<HealthFinding> findings = LibraryHealth::scan(scan, &error);
+    QVector<HealthFinding> selected;
+    for (const HealthFinding &finding : findings) {
+        if (finding.quarantineable)
+            selected.append(finding);
+    }
+    QVERIFY(!selected.isEmpty());
+
+    slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+        slm::ProcessUsage usage;
+        usage.prefixInUse = true;
+        usage.prefixUsers = {QStringLiteral("PID 4242 (wineserver)")};
+        return usage;
+    });
+    const bool ok = LibraryHealth::quarantine(scan, selected, &error);
+    slm::setProcessInspectorForTesting(
+        [](const QStringList &, const QStringList &) { return slm::ProcessUsage{}; });
+
+    QVERIFY(!ok);
+    QVERIFY(error.contains(QStringLiteral("Proton/Wine")));
+    QVERIFY(QFileInfo::exists(lock));
 }
 
 QTEST_MAIN(HealthTest)

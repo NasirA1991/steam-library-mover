@@ -8,7 +8,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure --timeout 60
 ```
 
-The suite has 15 CTest tests. Run it as a normal user; some filesystem and GUI tests skip when
+The suite has 19 CTest suites. Run it as a normal user; some filesystem and GUI tests skip when
 run as root, and a real move is always refused as root. The tests use temporary Steam roots, fixture
 manifests and injectable mount tables. They do not need a writable real Steam library.
 
@@ -21,14 +21,18 @@ manifests and injectable mount tables. They do not need a writable real Steam li
 | `tst_fileops` | Descriptor-relative recursive deletion, symlink-swap resistance and file roots. |
 | `tst_instance_lock` | Machine-wide lock rejection and reuse after release. |
 | `tst_library` | `libraryfolders.vdf` loading, compatdata symlink resolution and app-map updates. |
+| `tst_scanner` | Runtime classification, mixed-case keys, Snap roots and unavailable libraries. |
+| `tst_process_check` | Game and prefix process detection, including `WINEPREFIX` and unrelated Wine sessions. |
+| `tst_cli` | Numeric and legacy journal app IDs and unavailable libraries in list and Doctor output. |
+| `tst_transferfaults` | Injected sparse I/O and sync failures, interrupted publication, exclusive rename, mount changes and cleanup. |
 | `tst_mover` | End-to-end moves, prefixes, resume/repair, rollback (including the post-VDF-commit crash window and crafted-journal refusals), copy-time hash verification, parallel/sparse copies, atomic finalization, pause/cancel, NTFS and volatile-filesystem blockers, keep-source, batch VDF, journal/log file modes and pruned journals. |
 | `tst_doctor` | Compatdata states, safe symlink setup, non-empty-directory refusal and idempotent targets. |
-| `tst_scancache` | Scan-cache round-trip and isolated cache directories. |
+| `tst_scancache` | Scan-cache round-trip, stale capacity suppression and isolated cache directories. |
 | `tst_health` | Stale lock/temp/orphan detection and quarantine renames. |
 | `tst_theme` | Light/dark palette contrast. |
 | `tst_uiformat` | Drive names, home display, subtitles and full-path tooltips. |
 | `tst_artwork` | Local artwork, cache hits and disabled downloads. Live CDN fetching is a manual, network-dependent check. |
-| `tst_gui` | Offscreen scan, model, selection, review selection/refresh, batch queue, health dialog and transfer strip. |
+| `tst_gui` | Offscreen scan, model, selection, unavailable drives, batch space checks after deselection, backup estimates, health dialog, transfer strip, nested close prompts and simulated session shutdown. |
 
 The GUI tests set `QT_QPA_PLATFORM=offscreen` and use temporary `SLM_STATE_DIR`, `SLM_CACHE_DIR`
 and `XDG_CONFIG_HOME` paths. Process detection is injected in tests so a running host Steam client does
@@ -45,9 +49,19 @@ client; see the sandbox caveat below.
 
 ## Manual NTFS test
 
-`tests/manual/ntfs-loop.sh` creates two loopback NTFS images, mounts them with ntfs-3g, builds
-library fixtures and runs a move. It requires root and is intended for a developer machine, not CI.
-Always unmount the images and clean up loop devices afterwards.
+Close Steam and run the script as a regular user with a persistent Linux home directory.
+The script creates temporary libraries, moves a fixture in both directions, checks the
+payload, shader cache, shared prefix and unrelated files, then cleans up. With no drive
+arguments it needs ntfs-3g and uses sudo only to mount and unmount disposable loop images.
+To test two writable NTFS volumes without sudo, supply their mount paths.
+
+```bash
+tests/manual/ntfs-loop.sh build/steam-library-mover-cli /mnt/drive-a /mnt/drive-b
+```
+
+The GUI suite simulates a session close during a move. For desktop acceptance, also test
+logout in a disposable desktop session during a scan, active move, recovery and commit.
+Check that the session can close during scans and that a veto leaves an active transfer intact.
 
 ## Real-machine acceptance
 

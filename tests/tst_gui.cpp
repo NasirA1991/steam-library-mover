@@ -5,6 +5,8 @@
 #include <QMenu>
 #include <QContextMenuEvent>
 #include "gui/mainwindow.h"
+#include "gui/reviewdialog.h"
+#include "gui/uiformat.h"
 #include "core/scancache.h"
 #include "core/executor.h"
 #include "core/scanner.h"
@@ -22,6 +24,7 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFrame>
 #include <QMimeData>
 #include <QDir>
 #include <QLabel>
@@ -35,14 +38,17 @@
 #include <QScrollArea>
 #include <QSemaphore>
 #include <QSettings>
+#include <QStandardItemModel>
 #include <QThread>
 #include <QTableView>
 #include <QTableWidget>
+#include <QTextBrowser>
 #include <QToolButton>
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <atomic>
 #include <memory>
 
 #include <unistd.h>
@@ -56,6 +62,8 @@ private:
 private slots:
     void initTestCase();
     void closeDuringBackgroundWork();
+    void closeDuringActiveMove_data();
+    void closeDuringActiveMove();
     void startupAndSelection();
     void checkboxesDetailsAndTransferStrip();
     void gridAndFilteredSelection();
@@ -68,7 +76,11 @@ private slots:
     void recoverInterruptedMove_data();
     void recoverInterruptedMove();
     void batchMoveFlow();
+    void batchMoveUsesFreshMountsBetweenGames();
     void restoreDriveSortModeDoesNotCrash();
+    void reviewDialogRecomputesSpaceAndKeepBackup();
+    void unavailableLibraryDisabledInUi();
+    void cachedStartupSuppressesUnverifiedSpace();
 };
 
 void GuiTest::initTestCase()
@@ -675,6 +687,233 @@ void GuiTest::recoverInterruptedMove()
     QVERIFY(slm::MoveExecutor::unfinishedOperations().isEmpty());
 }
 
+void GuiTest::closeDuringActiveMove_data()
+{
+    QTest::addColumn<bool>("confirmClose");
+    QTest::addColumn<bool>("finishDuringPrompt");
+
+    QTest::newRow("reject_keeps_moving") << false << false;
+    QTest::newRow("reject_after_deferred_finish") << false << true;
+    QTest::newRow("confirm_cancels_and_defers_close") << true << false;
+    QTest::newRow("confirm_after_deferred_finish") << true << true;
+}
+
+void GuiTest::closeDuringActiveMove()
+{
+    QFETCH(bool, confirmClose);
+    QFETCH(bool, finishDuringPrompt);
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceManifest =
+        temp.filePath(QStringLiteral("libraryA/steamapps/appmanifest_12345.acf"));
+    const QString destLibrary = temp.filePath(QStringLiteral("libraryB"));
+    const QString destManifest =
+        destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf");
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath(QStringLiteral("state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath(QStringLiteral("cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
+
+    QSemaphore entered;
+    QSemaphore release;
+    std::atomic_bool holdMove{false};
+    std::atomic_bool heldOnce{false};
+    auto *guiThread = QThread::currentThread();
+    slm::setProcessInspectorForTesting([&](const QStringList &, const QStringList &games) {
+        if (holdMove.load(std::memory_order_acquire) && !games.isEmpty()
+            && QThread::currentThread() != guiThread && !heldOnce.exchange(true)) {
+            entered.release();
+            release.tryAcquire(1, 5000);
+        }
+        return slm::ProcessUsage{};
+    });
+    const auto cleanup = qScopeGuard([&] {
+        holdMove.store(false, std::memory_order_release);
+        release.release(4);
+        qunsetenv("SLM_MOUNTINFO_FILE");
+        slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+            return slm::ProcessUsage{};
+        });
+    });
+
+    struct TestWindow : MainWindow {
+        using MainWindow::handleCloseRequest;
+    } window;
+    window.show();
+    auto *table = window.findChild<QTableView *>();
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->model() && table->model()->rowCount() == 1, 8000);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+    QComboBox *destination = nullptr;
+    for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+        if (combo->findData(slm::canonicalOrAbsolute(destLibrary)) >= 0) {
+            destination = combo;
+            break;
+        }
+    }
+    QVERIFY(destination);
+    destination->setCurrentIndex(destination->findData(slm::canonicalOrAbsolute(destLibrary)));
+    table->selectAll();
+    QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+    QVERIFY(QMetaObject::invokeMethod(&window, "reviewMove", Qt::DirectConnection));
+
+    auto hasRunningWorker = [&window] {
+        for (auto *worker : window.findChildren<QThread *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (worker->isRunning())
+                return true;
+        }
+        return false;
+    };
+
+    bool reviewAccepted = false;
+    bool promptPhase = false;
+    bool sawPrompt = false;
+    bool reentrantClosed = true;
+    bool releasedDuringPrompt = false;
+    bool deferredSettled = false;
+    bool promptAnswered = false;
+    bool summaryClosed = false;
+    QString failure;
+    QElapsedTimer promptTimer;
+
+    QTimer watcher;
+    watcher.setInterval(15);
+    connect(&watcher, &QTimer::timeout, &window, [&] {
+        if (promptPhase && !promptAnswered) {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (box && (box->windowTitle() == QStringLiteral("Move in progress")
+                        || box->windowTitle() == QStringLiteral("Commit in progress"))) {
+                if (!sawPrompt) {
+                    sawPrompt = true;
+                    // Re-entrant close during nested prompt must be ignored.
+                    QCloseEvent nested;
+                    QApplication::sendEvent(&window, &nested);
+                    reentrantClosed = nested.isAccepted();
+                    if (finishDuringPrompt) {
+                        releasedDuringPrompt = true;
+                        release.release();
+                        return;
+                    }
+                }
+                if (finishDuringPrompt) {
+                    if (promptTimer.elapsed() > 10000) {
+                        failure = QStringLiteral("Timed out waiting for move to finish during prompt");
+                        box->reject();
+                        return;
+                    }
+                    if (hasRunningWorker() || !QFileInfo::exists(destManifest))
+                        return;
+                    // Wait one extra tick so queued onMoveFinished populates m_deferredResult.
+                    if (!deferredSettled) {
+                        deferredSettled = true;
+                        return;
+                    }
+                }
+                auto *btn = box->button(confirmClose ? QMessageBox::Yes : QMessageBox::No);
+                if (!btn) {
+                    failure = QStringLiteral("Missing Yes/No button on close confirmation dialog");
+                    box->reject();
+                    return;
+                }
+                promptAnswered = true;
+                btn->click();
+                return;
+            }
+        }
+
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *dialog = qobject_cast<QDialog *>(widget);
+            if (!dialog || !dialog->isVisible())
+                continue;
+            if (!reviewAccepted && dialog->windowTitle() == QStringLiteral("Review transfer")) {
+                auto *start = dialog->findChild<QPushButton *>(QStringLiteral("startTransfer"));
+                if (start && start->isEnabled()) {
+                    holdMove.store(true, std::memory_order_release);
+                    reviewAccepted = true;
+                    start->click();
+                }
+                continue;
+            }
+            if (auto *box = qobject_cast<QMessageBox *>(dialog)) {
+                const QString title = box->windowTitle();
+                if (title == QStringLiteral("Move in progress")
+                    || title == QStringLiteral("Commit in progress")) {
+                    continue;
+                }
+                if (title == QStringLiteral("Steam Library Mover")) {
+                    if (!summaryClosed) {
+                        if (auto *closeBtn = box->button(QMessageBox::Close))
+                            closeBtn->click();
+                        else
+                            box->accept();
+                        summaryClosed = true;
+                    }
+                } else {
+                    // Dismiss non-fatal environment or shutdown-report dialogs.
+                    box->accept();
+                }
+            }
+        }
+    });
+    watcher.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(reviewAccepted, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 10000);
+
+    QCloseEvent logout;
+    window.handleCloseRequest(&logout, true);
+    QVERIFY(!logout.isAccepted());
+    QVERIFY(window.isEnabled());
+    QVERIFY(window.isVisible());
+
+    promptPhase = true;
+    promptTimer.start();
+    const bool closedImmediately = window.close();
+
+    QVERIFY2(failure.isEmpty(), qPrintable(failure));
+    QVERIFY(sawPrompt);
+    QVERIFY(promptAnswered);
+    QVERIFY(!reentrantClosed);
+
+    if (confirmClose && !finishDuringPrompt) {
+        QVERIFY(!closedImmediately);
+        QVERIFY(!window.isEnabled());
+        QVERIFY(window.isVisible());
+        release.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 8000);
+        QVERIFY(QFileInfo::exists(sourceManifest));
+        QVERIFY(!QFileInfo::exists(destManifest));
+    } else if (confirmClose && finishDuringPrompt) {
+        QVERIFY(releasedDuringPrompt);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 8000);
+        QVERIFY(QFileInfo::exists(destManifest));
+        QVERIFY(!QFileInfo::exists(sourceManifest));
+    } else {
+        QVERIFY(!closedImmediately);
+        if (!finishDuringPrompt)
+            release.release();
+        QTRY_VERIFY_WITH_TIMEOUT(summaryClosed, 10000);
+        QVERIFY(window.isVisible());
+        QVERIFY(window.isEnabled());
+        QVERIFY(QFileInfo::exists(destManifest));
+        QVERIFY(!QFileInfo::exists(sourceManifest));
+        QVERIFY(slm::MoveExecutor::unfinishedOperations().isEmpty());
+    }
+
+    watcher.stop();
+    if (window.isVisible()) {
+        window.close();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 8000);
+    }
+}
+
 void GuiTest::batchMoveFlow()
 {
     QTemporaryDir temp;
@@ -798,6 +1037,120 @@ void GuiTest::batchMoveFlow()
     window.close();
 }
 
+void GuiTest::batchMoveUsesFreshMountsBetweenGames()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    QDir().mkpath(sourceLibrary + QStringLiteral("/steamapps/common/Test Game 2"));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/common/Test Game 2/game.dat"),
+                                QByteArray(4096, 'B')));
+    QVERIFY(testutil::writeFile(sourceLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf"),
+                                testutil::manifestText(12346, "Test Game 2", "Test Game 2", 4, 4096)
+                                    .toUtf8()));
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", (temp.path() + QStringLiteral("/cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
+    std::atomic_bool flippedRo{false};
+    // Deterministically flip destination to read-only right after Game 1
+    // commits its manifest (during Game 1's cleanup process check) so Game 2
+    // must fail preflight using fresh mounts rather than scan-era state.
+    slm::setProcessInspectorForTesting([&](const QStringList &, const QStringList &) {
+        if (!flippedRo.load(std::memory_order_relaxed)
+            && (QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"))
+                || QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf")))) {
+            const QByteArray roData = QByteArrayLiteral("36 35 98:0 / ")
+                + QFile::encodeName(QDir(temp.path()).absolutePath())
+                + QByteArrayLiteral(" rw,relatime - ext4 /dev/slm-test rw\n")
+                + QByteArrayLiteral("37 36 98:1 / ")
+                + QFile::encodeName(QDir(destLibrary).absolutePath())
+                + QByteArrayLiteral(" ro,relatime - ext4 /dev/slm-dest ro\n");
+            if (testutil::writeFile(mountInfoFile, roData))
+                flippedRo.store(true, std::memory_order_relaxed);
+        }
+        return slm::ProcessUsage{};
+    });
+    const auto envCleanup = qScopeGuard([] {
+        qunsetenv("SLM_MOUNTINFO_FILE");
+        slm::setProcessInspectorForTesting([](const QStringList &, const QStringList &) {
+            return slm::ProcessUsage{};
+        });
+    });
+
+    MainWindow window;
+    window.show();
+    auto *table = window.findChild<QTableView *>();
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->model() && table->model()->rowCount() == 2, 8000);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+    QComboBox *destination = nullptr;
+    for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+        if (combo->findData(slm::canonicalOrAbsolute(destLibrary)) >= 0) {
+            destination = combo;
+            break;
+        }
+    }
+    QVERIFY(destination);
+    destination->setCurrentIndex(destination->findData(slm::canonicalOrAbsolute(destLibrary)));
+    table->selectAll();
+    QVERIFY(QMetaObject::invokeMethod(&window, "reviewMove", Qt::DirectConnection));
+
+    bool reviewAccepted = false;
+    bool summaryClosed = false;
+    QString summaryText;
+    QTimer watcher;
+    watcher.setInterval(20);
+    QObject::connect(&watcher, &QTimer::timeout, [&]() {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *dialog = qobject_cast<QDialog *>(widget);
+            if (!dialog || !dialog->isVisible())
+                continue;
+            if (!reviewAccepted && dialog->windowTitle() == QStringLiteral("Review transfer")) {
+                if (auto *start = dialog->findChild<QPushButton *>(QStringLiteral("startTransfer"));
+                    start && start->isEnabled()) {
+                    start->click();
+                    reviewAccepted = true;
+                }
+            }
+            if (auto *message = qobject_cast<QMessageBox *>(dialog)) {
+                if (message->windowTitle() == QStringLiteral("Steam Library Mover")) {
+                    summaryText = message->text() + QLatin1Char('\n')
+                        + message->informativeText() + QLatin1Char('\n')
+                        + message->detailedText();
+                    if (!summaryClosed) {
+                        if (QAbstractButton *close = message->button(QMessageBox::Close))
+                            close->click();
+                        else
+                            message->accept();
+                        summaryClosed = true;
+                    }
+                } else {
+                    message->accept();
+                }
+            }
+        }
+    });
+    watcher.start();
+    QTRY_VERIFY_WITH_TIMEOUT(reviewAccepted, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(summaryClosed, 15000);
+    watcher.stop();
+
+    QVERIFY(flippedRo.load());
+    const bool moved1 = QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12345.acf"));
+    const bool moved2 = QFileInfo::exists(destLibrary + QStringLiteral("/steamapps/appmanifest_12346.acf"));
+    QVERIFY2(moved1 != moved2, "Expected exactly one game to finish before read-only remount stopped the second");
+    QVERIFY2(summaryText.contains(QStringLiteral("read-only"), Qt::CaseInsensitive),
+             qPrintable(summaryText));
+    window.close();
+}
+
 void GuiTest::restoreDriveSortModeDoesNotCrash()
 {
     QTemporaryDir temp;
@@ -832,6 +1185,408 @@ void GuiTest::restoreDriveSortModeDoesNotCrash()
 
     settings.remove(QStringLiteral("window/sortMode"));
     settings.sync();
+}
+
+void GuiTest::reviewDialogRecomputesSpaceAndKeepBackup()
+{
+    constexpr quint64 kMiB = 1024ull * 1024ull;
+    const quint64 freeBytes = 600 * kMiB;
+    const quint64 totalBytes = 1000 * kMiB;
+
+    auto makePlan = [&](quint32 appId, const QString &name, quint64 bytes) {
+        slm::MovePlan plan;
+        plan.game.appId = appId;
+        plan.game.name = name;
+        plan.game.sizeOnDisk = bytes;
+        plan.game.libraryPath = QStringLiteral("/mnt/src/SteamLibrary");
+        plan.sourceLibraryPath = plan.game.libraryPath;
+        plan.destLibraryPath = QStringLiteral("/mnt/dest/SteamLibrary");
+        plan.bytesPerMount.insert(QStringLiteral("/mnt/dest"), bytes);
+        plan.requiredPerMount.insert(QStringLiteral("/mnt/dest"),
+                                     bytes + slm::MovePlanner::reserveBytesFor(bytes));
+        plan.freePerMount.insert(QStringLiteral("/mnt/dest"), freeBytes);
+        plan.totalBytes = bytes;
+        plan.snapshot.sourceMountId = QStringLiteral("10");
+        plan.snapshot.destinationMountId = QStringLiteral("20");
+        return plan;
+    };
+
+    const QHash<QString, QString> sourceNames{
+        {QStringLiteral("/mnt/src/SteamLibrary"), QStringLiteral("Source SSD")},
+    };
+
+    // 1. Two 200 MiB games exceed 600 MiB free with per-game reserves (912 > 600),
+    //    but unchecking Game 1 clears the stale insufficient-space blocker on Game 2.
+    {
+        slm::MovePlan plan1 = makePlan(101, QStringLiteral("Game One"), 200 * kMiB);
+        slm::MovePlan plan2 = makePlan(102, QStringLiteral("Game Two"), 200 * kMiB);
+        plan2.issues.append({slm::Severity::Blocker, QStringLiteral("insufficient-space"),
+                             QStringLiteral("Not enough free space on /mnt/dest"),
+                             QStringLiteral("Need 456.0 MiB including reserve; 144.0 MiB free.")});
+
+        ReviewDialog dialog({plan1, plan2}, QStringLiteral("Dest Drive"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *start = dialog.findChild<QPushButton *>(QStringLiteral("startTransfer"));
+        auto *blocked = dialog.findChild<QFrame *>(QStringLiteral("blockedBanner"));
+        auto *table = dialog.findChild<QTableWidget *>();
+        auto *keepBackup = dialog.findChild<QCheckBox *>(QStringLiteral("keepSourceBackup"));
+        auto *spaceAfterNote = dialog.findChild<QLabel *>(QStringLiteral("spaceAfterNote"));
+        auto *issues = dialog.findChild<QTextBrowser *>();
+        QVERIFY(start && blocked && table && keepBackup && spaceAfterNote && issues);
+        QVERIFY(!start->isEnabled());
+        QVERIFY(!blocked->isHidden());
+
+        auto *check0 = qobject_cast<QCheckBox *>(table->cellWidget(0, 0));
+        QVERIFY(check0);
+        check0->setChecked(false);
+
+        QVERIFY(start->isEnabled());
+        QVERIFY(blocked->isHidden());
+        QVERIFY(spaceAfterNote->text().contains(QStringLiteral("source recovers")));
+
+        const QVector<slm::MovePlan> accepted = dialog.acceptedPlans();
+        QCOMPARE(accepted.size(), 1);
+        QCOMPARE(accepted.first().game.appId, 102u);
+        QVERIFY(!accepted.first().hasBlocker());
+        QVERIFY(!accepted.first().options.keepSourceBackup);
+
+        // Toggling keepSourceBackup updates both recovery text and accepted plan options.
+        keepBackup->setChecked(true);
+        QVERIFY(!spaceAfterNote->text().contains(QStringLiteral("source recovers")));
+        QVERIFY(spaceAfterNote->text().contains(QStringLiteral("backup")));
+        QVERIFY(issues->toPlainText().contains(QStringLiteral("backup")));
+        const QVector<slm::MovePlan> withBackup = dialog.acceptedPlans();
+        QCOMPARE(withBackup.size(), 1);
+        QVERIFY(withBackup.first().options.keepSourceBackup);
+
+        keepBackup->setChecked(false);
+        QVERIFY(spaceAfterNote->text().contains(QStringLiteral("source recovers")));
+
+        // Re-selecting Game 1 restores the cumulative capacity blocker.
+        check0->setChecked(true);
+        QVERIFY(!start->isEnabled());
+        QVERIFY(!blocked->isHidden());
+    }
+
+    // 2. Unrelated blockers must never be lost when stale insufficient-space clears.
+    {
+        slm::MovePlan plan1 = makePlan(201, QStringLiteral("Game One"), 200 * kMiB);
+        slm::MovePlan plan2 = makePlan(202, QStringLiteral("Game Two"), 200 * kMiB);
+        plan2.issues.append({slm::Severity::Blocker, QStringLiteral("insufficient-space"),
+                             QStringLiteral("Not enough free space on /mnt/dest"),
+                             QStringLiteral("stale")});
+        plan2.issues.append({slm::Severity::Blocker, QStringLiteral("prefix-conflict"),
+                             QStringLiteral("A different Proton prefix already exists at the destination"),
+                             QStringLiteral("/mnt/dest/compatdata/202")});
+
+        ReviewDialog dialog({plan1, plan2}, QStringLiteral("Dest Drive"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *start = dialog.findChild<QPushButton *>(QStringLiteral("startTransfer"));
+        auto *table = dialog.findChild<QTableWidget *>();
+        auto *issues = dialog.findChild<QTextBrowser *>();
+        QVERIFY(start && table && issues);
+        auto *check0 = qobject_cast<QCheckBox *>(table->cellWidget(0, 0));
+        QVERIFY(check0);
+        check0->setChecked(false);
+
+        QVERIFY(!start->isEnabled());
+        QVERIFY(issues->toPlainText().contains(QStringLiteral("Proton prefix")));
+        QVERIFY(!issues->toPlainText().contains(QStringLiteral("Not enough free space")));
+    }
+
+    // 3. NTFS acknowledgement still gates Start, and cumulative space still blocks even when ticked.
+    {
+        slm::MovePlan plan1 = makePlan(301, QStringLiteral("Game One"), 200 * kMiB);
+        slm::MovePlan plan2 = makePlan(302, QStringLiteral("Game Two"), 200 * kMiB);
+        const slm::Issue ntfsAck{slm::Severity::Blocker, QStringLiteral("windows-filesystem-ack"),
+                                 QStringLiteral("Acknowledge the Windows-filesystem warning first"),
+                                 QStringLiteral("Native games may not run.")};
+        plan1.issues.append(ntfsAck);
+        plan2.issues.append(ntfsAck);
+
+        ReviewDialog dialog({plan1, plan2}, QStringLiteral("NTFS Drive"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *start = dialog.findChild<QPushButton *>(QStringLiteral("startTransfer"));
+        auto *table = dialog.findChild<QTableWidget *>();
+        auto *ack = dialog.findChild<QCheckBox *>(QStringLiteral("ntfsAck"));
+        QVERIFY(start && table && ack);
+
+        QVERIFY(!start->isEnabled());
+        ack->setChecked(true);
+        QVERIFY(!start->isEnabled()); // Still blocked by cumulative space.
+        ack->setChecked(false);
+
+        auto *check0 = qobject_cast<QCheckBox *>(table->cellWidget(0, 0));
+        QVERIFY(check0);
+        check0->setChecked(false);
+        QVERIFY(!start->isEnabled()); // Still blocked by NTFS acknowledgement.
+
+        ack->setChecked(true);
+        QVERIFY(start->isEnabled());
+        const QVector<slm::MovePlan> accepted = dialog.acceptedPlans();
+        QCOMPARE(accepted.size(), 1);
+        QVERIFY(accepted.first().options.allowNtfsNative);
+        QVERIFY(!accepted.first().hasBlocker());
+    }
+
+    // 4. Small games each fitting (10 + 256 = 266 <= 500 MiB) must still block when
+    //    combined per-game reserves exceed free space (266 + 266 = 532 > 500 MiB),
+    //    and unblock once one game is deselected.
+    {
+        const quint64 smallFree = 500 * kMiB;
+        slm::MovePlan small1 = makePlan(401, QStringLiteral("Tiny One"), 10 * kMiB);
+        slm::MovePlan small2 = makePlan(402, QStringLiteral("Tiny Two"), 10 * kMiB);
+        small1.freePerMount.insert(QStringLiteral("/mnt/dest"), smallFree);
+        small2.freePerMount.insert(QStringLiteral("/mnt/dest"), smallFree);
+
+        ReviewDialog dialog({small1, small2}, QStringLiteral("Dest Drive"), smallFree, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *start = dialog.findChild<QPushButton *>(QStringLiteral("startTransfer"));
+        auto *blocked = dialog.findChild<QFrame *>(QStringLiteral("blockedBanner"));
+        auto *table = dialog.findChild<QTableWidget *>();
+        QVERIFY(start && blocked && table);
+        QVERIFY(!start->isEnabled());
+        QVERIFY(!blocked->isHidden());
+
+        auto *check0 = qobject_cast<QCheckBox *>(table->cellWidget(0, 0));
+        QVERIFY(check0);
+        check0->setChecked(false);
+        QVERIFY(start->isEnabled());
+        QVERIFY(blocked->isHidden());
+    }
+
+    // Identical deficits on separate filesystems must name both affected mounts.
+    {
+        auto plan = makePlan(450, QStringLiteral("Split Game"), 400 * kMiB);
+        const QString prefix = QStringLiteral("/mnt/prefix");
+        plan.bytesPerMount.insert(prefix, 400 * kMiB);
+        plan.freePerMount.insert(prefix, freeBytes);
+        plan.totalBytes += 400 * kMiB;
+        ReviewDialog dialog({plan}, QStringLiteral("Dest Drive"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *issues = dialog.findChild<QTextBrowser *>();
+        QVERIFY(issues);
+        const QString findings = issues->toPlainText();
+        QVERIFY(findings.contains(QStringLiteral("Not enough free space on /mnt/dest")));
+        QVERIFY(findings.contains(QStringLiteral("Not enough free space on /mnt/prefix")));
+    }
+
+    // Shared capacity findings belong to the queue, other findings to each game.
+    {
+        auto first = makePlan(451, QStringLiteral("First Game"), 400 * kMiB);
+        auto second = makePlan(452, QStringLiteral("Second Game"), 400 * kMiB);
+        const slm::Issue warning{slm::Severity::Warning, QStringLiteral("test-warning"),
+                                 QStringLiteral("Check game settings"), {}};
+        first.issues.append(warning);
+        second.issues.append(warning);
+        ReviewDialog dialog({first, second}, QStringLiteral("Dest Drive"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *issues = dialog.findChild<QTextBrowser *>();
+        QVERIFY(issues);
+        const QString findings = issues->toPlainText();
+        QCOMPARE(findings.count(QStringLiteral("Not enough free space on /mnt/dest")), 1);
+        QVERIFY(findings.contains(QStringLiteral("Selected queue")));
+        QVERIFY(findings.contains(QStringLiteral("First Game — Warning: Check game settings")));
+        QVERIFY(findings.contains(QStringLiteral("Second Game — Warning: Check game settings")));
+    }
+
+    // 5. Same-mount move reflects keepSourceBackup in both spaceAfter and spaceAfterNote.
+    {
+        slm::MovePlan sameMount = makePlan(501, QStringLiteral("Same Drive Game"), 200 * kMiB);
+        sameMount.snapshot.sourceMountId = QStringLiteral("42");
+        sameMount.snapshot.destinationMountId = QStringLiteral("42");
+
+        ReviewDialog dialog({sameMount}, QStringLiteral("Same SSD"), freeBytes, totalBytes,
+                            sourceNames, slm::MoveOptions{});
+        auto *keepBackup = dialog.findChild<QCheckBox *>(QStringLiteral("keepSourceBackup"));
+        auto *spaceAfter = dialog.findChild<QLabel *>(QStringLiteral("spaceAfter"));
+        auto *spaceAfterNote = dialog.findChild<QLabel *>(QStringLiteral("spaceAfterNote"));
+        QVERIFY(keepBackup && spaceAfter && spaceAfterNote);
+        QVERIFY(spaceAfter->text().contains(slm::formatBytes(freeBytes)));
+        QVERIFY(spaceAfterNote->text().contains(QStringLiteral("same drive: recovers")));
+
+        keepBackup->setChecked(true);
+        QVERIFY(spaceAfter->text().contains(slm::formatBytes(freeBytes - 200 * kMiB)));
+        QVERIFY(spaceAfterNote->text().contains(QStringLiteral("backup")));
+        QVERIFY(!spaceAfterNote->text().contains(QStringLiteral("recovers")));
+    }
+}
+
+void GuiTest::unavailableLibraryDisabledInUi()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.filePath(QStringLiteral("libraryA"));
+    const QString destLibrary = temp.filePath(QStringLiteral("libraryB"));
+    const QString missingLibrary = temp.filePath(QStringLiteral("unmountedDrive/SteamLibrary"));
+    QVERIFY(testutil::writeFile(
+        steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf"),
+        testutil::libraryFoldersText(steamRoot,
+                                     {{sourceLibrary, {12345}},
+                                      {destLibrary, {}},
+                                      {missingLibrary, {}}}).toUtf8()));
+
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath(QStringLiteral("state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath(QStringLiteral("cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
+    const auto cleanup = qScopeGuard([] { qunsetenv("SLM_MOUNTINFO_FILE"); });
+
+    MainWindow window;
+    window.show();
+    auto *list = window.findChild<QListWidget *>(QStringLiteral("libraryList"));
+    auto *dest = window.findChild<QComboBox *>(QStringLiteral("destination"));
+    QVERIFY(list && dest);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning() && dest->count() >= 5, 8000);
+
+    const QString canonicalMissing = slm::canonicalOrAbsolute(missingLibrary);
+    QListWidgetItem *missingSidebarItem = nullptr;
+    for (int i = 0; i < list->count(); ++i) {
+        if (list->item(i)->data(Qt::UserRole).toString() == canonicalMissing) {
+            missingSidebarItem = list->item(i);
+            break;
+        }
+    }
+    QVERIFY(missingSidebarItem);
+    const QString sidebarSubtitle = missingSidebarItem->data(ui::SubtitleRole).toString();
+    QVERIFY2(sidebarSubtitle.contains(QStringLiteral("Unavailable")), qPrintable(sidebarSubtitle));
+    QVERIFY2(!sidebarSubtitle.contains(QStringLiteral("free")), qPrintable(sidebarSubtitle));
+    QCOMPARE(missingSidebarItem->data(ui::UsagePercentRole).toInt(), -1);
+
+    const int missingDestIndex = dest->findData(canonicalMissing);
+    QVERIFY(missingDestIndex > 0);
+    QVERIFY2(dest->itemText(missingDestIndex).contains(QStringLiteral("unavailable")),
+             qPrintable(dest->itemText(missingDestIndex)));
+    QVERIFY2(!dest->itemText(missingDestIndex).contains(QStringLiteral("free")),
+             qPrintable(dest->itemText(missingDestIndex)));
+    auto *comboModel = qobject_cast<QStandardItemModel *>(dest->model());
+    QVERIFY(comboModel);
+    QVERIFY(!(comboModel->item(missingDestIndex)->flags() & Qt::ItemIsEnabled));
+
+    const int validDestIndex = dest->findData(slm::canonicalOrAbsolute(destLibrary));
+    QVERIFY(validDestIndex > 0);
+    QVERIFY(comboModel->item(validDestIndex)->flags() & Qt::ItemIsEnabled);
+    window.close();
+}
+
+void GuiTest::cachedStartupSuppressesUnverifiedSpace()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.filePath(QStringLiteral("libraryA"));
+    const QString destLibrary = temp.filePath(QStringLiteral("libraryB"));
+    const QString missingLibrary = temp.filePath(QStringLiteral("unmountedDrive/SteamLibrary"));
+    QVERIFY(testutil::writeFile(
+        steamRoot + QStringLiteral("/steamapps/libraryfolders.vdf"),
+        testutil::libraryFoldersText(steamRoot,
+                                     {{sourceLibrary, {12345}},
+                                      {destLibrary, {}},
+                                      {missingLibrary, {}}}).toUtf8()));
+
+    qputenv("SLM_STEAM_ROOT", steamRoot.toUtf8());
+    qputenv("SLM_STATE_DIR", temp.filePath(QStringLiteral("state")).toUtf8());
+    qputenv("SLM_CACHE_DIR", temp.filePath(QStringLiteral("cache")).toUtf8());
+    qputenv("SLM_DISABLE_ARTWORK", "1");
+    const QString mountInfoFile = testutil::writeMountInfoFile(temp.path());
+    QVERIFY(!mountInfoFile.isEmpty());
+    qputenv("SLM_MOUNTINFO_FILE", mountInfoFile.toUtf8());
+    const auto cleanup = qScopeGuard([] { qunsetenv("SLM_MOUNTINFO_FILE"); });
+
+    // Capture a valid v2 cache where libraryB was mounted and missingLibrary was unavailable.
+    const slm::MountTable mounts = slm::MountTable::load();
+    QString scanError;
+    const slm::SteamScan initialScan =
+        slm::scanSteam({steamRoot, slm::InstallKind::Native}, mounts, &scanError);
+    QVERIFY2(scanError.isEmpty(), qPrintable(scanError));
+    QVERIFY(slm::ScanCache::save(initialScan, &scanError));
+
+    // Unmount libraryB (remove steamapps) before launching the window.
+    QVERIFY(QDir(destLibrary + QStringLiteral("/steamapps")).removeRecursively());
+
+    slm::SteamScan cached;
+    QVERIFY2(slm::ScanCache::load(initialScan.root, &cached, &scanError), qPrintable(scanError));
+
+    MainWindow window;
+    window.show();
+    auto *list = window.findChild<QListWidget *>(QStringLiteral("libraryList"));
+    auto *dest = window.findChild<QComboBox *>(QStringLiteral("destination"));
+    auto *table = window.findChild<QTableView *>(QStringLiteral("gameTable"));
+    auto *capacity = window.findChild<QProgressBar *>(QStringLiteral("capacity"));
+    auto *projection = window.findChild<QLabel *>(QStringLiteral("transferProjection"));
+    QVERIFY(list && dest && table && capacity && projection);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+    // Apply the cached scan to verify cached-startup display deterministically:
+    // unverified space is suppressed, while known-missing libraries remain Unavailable.
+    QVERIFY(QMetaObject::invokeMethod(&window, "applyCachedScan", Qt::DirectConnection,
+                                      Q_ARG(slm::SteamScan, cached)));
+
+    const QString canonicalSource = slm::canonicalOrAbsolute(sourceLibrary);
+    const QString canonicalDest = slm::canonicalOrAbsolute(destLibrary);
+    const QString canonicalMissing = slm::canonicalOrAbsolute(missingLibrary);
+
+    auto findSidebar = [&](const QString &path) -> QListWidgetItem * {
+        for (int i = 0; i < list->count(); ++i) {
+            if (list->item(i)->data(Qt::UserRole).toString() == path)
+                return list->item(i);
+        }
+        return nullptr;
+    };
+
+    QListWidgetItem *cachedSourceItem = findSidebar(canonicalSource);
+    QListWidgetItem *cachedDestItem = findSidebar(canonicalDest);
+    QListWidgetItem *cachedMissingItem = findSidebar(canonicalMissing);
+    QVERIFY(cachedSourceItem && cachedDestItem && cachedMissingItem);
+
+    QVERIFY(cachedSourceItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("Refreshing")));
+    QVERIFY(!cachedSourceItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("free")));
+    QCOMPARE(cachedSourceItem->data(ui::UsagePercentRole).toInt(), -1);
+    QVERIFY(cachedSourceItem->toolTip().contains(QStringLiteral("refreshing")));
+
+    QVERIFY(cachedDestItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("Refreshing")));
+    QVERIFY(!cachedDestItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("free")));
+    QCOMPARE(cachedDestItem->data(ui::UsagePercentRole).toInt(), -1);
+
+    QVERIFY(cachedMissingItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("Unavailable")));
+    QVERIFY(!cachedMissingItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("free")));
+    QCOMPARE(cachedMissingItem->data(ui::UsagePercentRole).toInt(), -1);
+
+    auto *comboModel = qobject_cast<QStandardItemModel *>(dest->model());
+    QVERIFY(comboModel);
+    const int cachedDestIdx = dest->findData(canonicalDest);
+    const int cachedMissingIdx = dest->findData(canonicalMissing);
+    QVERIFY(cachedDestIdx > 0 && cachedMissingIdx > 0);
+    QVERIFY(dest->itemText(cachedDestIdx).contains(QStringLiteral("refreshing")));
+    QVERIFY(!dest->itemText(cachedDestIdx).contains(QStringLiteral("free")));
+    QVERIFY(!(comboModel->item(cachedDestIdx)->flags() & Qt::ItemIsEnabled));
+    QVERIFY(dest->itemText(cachedMissingIdx).contains(QStringLiteral("unavailable")));
+    QVERIFY(!(comboModel->item(cachedMissingIdx)->flags() & Qt::ItemIsEnabled));
+
+    QVERIFY(!capacity->isVisible());
+    QVERIFY(projection->text().contains(QStringLiteral("Refreshing")));
+    const QModelIndex driveIdx = table->model()->index(0, GameTableModel::DriveColumn);
+    QVERIFY(driveIdx.data(Qt::ToolTipRole).toString().contains(QStringLiteral("refreshing")));
+
+    // After a fresh rescan, libraryA shows live free space and unmounted libraryB is Unavailable.
+    QVERIFY(QMetaObject::invokeMethod(&window, "rescan", Qt::DirectConnection));
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isScanning(), 8000);
+
+    QListWidgetItem *liveSourceItem = findSidebar(canonicalSource);
+    QListWidgetItem *liveDestItem = findSidebar(canonicalDest);
+    QVERIFY(liveSourceItem && liveDestItem);
+    QVERIFY(liveSourceItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("free")));
+    QVERIFY(liveDestItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("Unavailable")));
+    QVERIFY(!liveDestItem->data(ui::SubtitleRole).toString().contains(QStringLiteral("free")));
+    const int liveDestIdx = dest->findData(canonicalDest);
+    QVERIFY(liveDestIdx > 0);
+    QVERIFY(dest->itemText(liveDestIdx).contains(QStringLiteral("unavailable")));
+    QVERIFY(!(comboModel->item(liveDestIdx)->flags() & Qt::ItemIsEnabled));
+    window.close();
 }
 
 QTEST_MAIN(GuiTest)

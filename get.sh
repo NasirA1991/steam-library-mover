@@ -489,7 +489,7 @@ handle_installed_package() {
 fuse2_available() {
     command -v fusermount >/dev/null 2>&1 || return 1
     if command -v ldconfig >/dev/null 2>&1; then
-        ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2' && return 0
+        ldconfig -p 2>/dev/null | grep 'libfuse\.so\.2' >/dev/null && return 0
         return 1
     fi
     local dir

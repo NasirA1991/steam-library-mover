@@ -28,6 +28,7 @@ public:
         qint64 ctimeNsec = 0;
         quint64 device = 0;
         quint64 inode = 0;
+        qint64 readStartSec = 0;
     };
     using HashLookup = QHash<QString, FileHash>;
 

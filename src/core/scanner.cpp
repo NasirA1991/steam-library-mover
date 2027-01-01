@@ -47,8 +47,10 @@ InstallKind kindForPath(const QString &path)
 
 const VdfNode *findCompatMapping(const VdfNode &node)
 {
-    if (node.isObject && node.key == QStringLiteral("CompatToolMapping"))
+    if (node.isObject
+        && node.key.compare(QStringLiteral("CompatToolMapping"), Qt::CaseInsensitive) == 0) {
         return &node;
+    }
     for (const VdfNode &child : node.children) {
         if (const VdfNode *found = findCompatMapping(child))
             return found;
@@ -195,34 +197,81 @@ const QSet<quint32> &knownSystemAppIds()
 {
     static const QSet<quint32> ids = {
         228980,  // Steamworks Common Redistributables
+        250820,  // SteamVR
+        858280,  // Proton 3.7
+        961940,  // Proton 3.16
+        1054830, // Proton 4.2
         1070560, // Steam Linux Runtime 1.0 (scout)
-        1391110, // Steam Linux Runtime 2.0 (soldier)
-        1628350, // Steam Linux Runtime 3.0 (sniper)
-        4183110, // Steam Linux Runtime 4.0
-        1493710, // Proton Experimental
-        2805730, // Proton 9.0
-        2348590, // Proton 8.0
-        3658110, // Proton 10.0
+        1113280, // Proton 4.11
         1161040, // Proton BattlEye Runtime
+        1245040, // Proton 5.0
+        1391110, // Steam Linux Runtime 2.0 (soldier)
+        1420170, // Proton 5.13
+        1493710, // Proton Experimental
+        1580130, // Proton 6.3
+        1628350, // Steam Linux Runtime 3.0 (sniper)
         1826330, // Proton EasyAntiCheat Runtime
+        1887720, // Proton 7.0
+        2180100, // Proton Hotfix
+        2348590, // Proton 8.0
+        2805730, // Proton 9.0
+        3658110, // Proton 10.0
+        4183110, // Steam Linux Runtime 4.0
     };
     return ids;
+}
+
+bool looksLikeProtonRuntimeName(const QString &raw)
+{
+    const QString value = raw.trimmed();
+    if (value.isEmpty())
+        return false;
+    if (value.compare(QStringLiteral("proton"), Qt::CaseInsensitive) == 0)
+        return true;
+    static const QRegularExpression versioned(
+        QStringLiteral(
+            R"(^proton(?:\s*-\s*|\s+)(?:experimental|hotfix|next|[0-9]{1,2}(?:\.[0-9]+)?(?:\s*\(?beta\)?)?)$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (versioned.match(value).hasMatch())
+        return true;
+    static const QRegularExpression anticheatRuntime(
+        QStringLiteral(R"(^proton\s+(?:battleye|easyanticheat)\s+runtime$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return anticheatRuntime.match(value).hasMatch();
+}
+
+bool looksLikeSteamVrName(const QString &raw)
+{
+    const QString value = raw.trimmed();
+    if (value.isEmpty())
+        return false;
+    static const QRegularExpression steamVr(
+        QStringLiteral(R"(^steamvr(?:\s*\(?beta\)?)?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return steamVr.match(value).hasMatch();
 }
 
 bool looksLikeSystemComponent(const AppManifest &manifest)
 {
     if (knownSystemAppIds().contains(manifest.appId))
         return true;
+    if (looksLikeProtonRuntimeName(manifest.name)
+        || looksLikeProtonRuntimeName(manifest.installDir)) {
+        return true;
+    }
+    if (looksLikeSteamVrName(manifest.name) || looksLikeSteamVrName(manifest.installDir))
+        return true;
     const QString name = manifest.name.toLower();
     const QString dir = manifest.installDir.toLower();
-    if (name == QStringLiteral("proton") || dir == QStringLiteral("proton"))
-        return true;
     if (name.contains(QStringLiteral("steam linux runtime"))
-        || dir.contains(QStringLiteral("steamlinuxruntime")))
+        || dir.contains(QStringLiteral("steamlinuxruntime"))) {
         return true;
+    }
     if (name.contains(QStringLiteral("steamworks shared"))
-        || dir.contains(QStringLiteral("steamworks shared")))
+        || dir.contains(QStringLiteral("steamworks shared"))
+        || name.contains(QStringLiteral("steamworks common redistributables"))) {
         return true;
+    }
     return false;
 }
 
@@ -301,13 +350,14 @@ void appendUniqueRoot(QVector<SteamRoot> &roots, const QString &path, QStringLis
     const QString steamapps = joinPath(canonical, QStringLiteral("steamapps"));
     if (!QFileInfo::exists(vdf) && !QFileInfo(steamapps).isDir())
         return;
-    for (const SteamRoot &root : roots) {
-        if (root.path == canonical)
+    for (const SteamRoot &existing : roots) {
+        if (existing.path == canonical)
             return;
     }
-    roots.append({canonical, kindForPath(canonical)});
+    const SteamRoot found{canonical, kindForPath(canonical)};
+    roots.append(found);
     if (notes)
-        notes->append(QStringLiteral("Found Steam root: %1 (%2)").arg(canonical, kindForPath(canonical) == InstallKind::Flatpak ? QStringLiteral("Flatpak") : QStringLiteral("native")));
+        notes->append(QStringLiteral("Found Steam root: %1 (%2)").arg(canonical, found.kindName()));
 }
 
 } // namespace
@@ -360,7 +410,13 @@ SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *er
     scan.issues = loaded.issues;
     const QMap<quint32, QString> compatTools = loadCompatToolMapping(root);
 
+    const auto isLibraryAvailable = [](const Library &library) {
+        return !library.mount.mountPoint.isEmpty() && QFileInfo(library.steamappsPath()).isDir();
+    };
+
     for (const Library &library : scan.libraries) {
+        if (!isLibraryAvailable(library))
+            continue;
         if (library.compatdata.state == CompatDataState::BrokenSymlink) {
             scan.issues.append({Severity::Warning, QStringLiteral("compatdata-broken"),
                                 QStringLiteral("Broken compatdata symlink in %1").arg(library.rawPath),
@@ -381,6 +437,8 @@ SteamScan scanSteam(const SteamRoot &root, const MountTable &mounts, QString *er
     for (const Library &library : scan.libraries) {
         if (cancel && cancel())
             return cancelled();
+        if (!isLibraryAvailable(library))
+            continue;
         const QString steamapps = library.steamappsPath();
         QDir dir(steamapps);
         const QStringList manifests = dir.entryList({QStringLiteral("appmanifest_*.acf")}, QDir::Files,

@@ -123,6 +123,13 @@ QString blockDeviceForQueue(const QString &basename)
 
 } // namespace
 
+bool isLibraryAvailable(const slm::Library &library)
+{
+    return !library.mount.mountPoint.isEmpty()
+        || !library.mount.fsType.isEmpty()
+        || library.mount.totalBytes > 0;
+}
+
 QString driveTypeLabel(const slm::MountInfo &mount)
 {
     if (mount.fsClass == slm::FsClass::Network || mount.isNetwork())
@@ -201,6 +208,16 @@ QString driveDisplayName(const slm::Library &library)
 
 QString driveSubtitle(const slm::Library &library, int gameCount)
 {
+    if (!isLibraryAvailable(library)) {
+        QStringList parts;
+        parts << QStringLiteral("Unavailable");
+        if (gameCount >= 0) {
+            parts << QStringLiteral("%1 %2")
+                         .arg(gameCount)
+                         .arg(gameCount == 1 ? QStringLiteral("game") : QStringLiteral("games"));
+        }
+        return parts.join(QStringLiteral(" · "));
+    }
     QStringList parts;
     QString driveType = driveTypeLabel(library.mount);
     driveType.replace(QStringLiteral("SATA SSD"), QStringLiteral("SSD"));
@@ -225,8 +242,16 @@ QString driveSubtitle(const slm::Library &library, int gameCount)
     return parts.join(QStringLiteral(" · "));
 }
 
-QString driveTooltip(const slm::Library &library)
+QString driveTooltip(const slm::Library &library, bool includeSpace)
 {
+    if (!isLibraryAvailable(library)) {
+        QStringList lines;
+        lines << library.rawPath;
+        lines << QStringLiteral("Drive name: %1").arg(driveDisplayName(library));
+        lines << QStringLiteral("Status: Unavailable (library path or steamapps directory is missing)");
+        lines << QStringLiteral("Mount the drive, then rescan.");
+        return lines.join(QLatin1Char('\n'));
+    }
     QStringList lines;
     lines << library.rawPath;
     lines << QStringLiteral("Drive name: %1").arg(driveDisplayName(library));
@@ -239,19 +264,23 @@ QString driveTooltip(const slm::Library &library)
     const QString driveType = driveTypeLabel(library.mount);
     if (!driveType.isEmpty())
         lines << QStringLiteral("Drive type: %1").arg(driveType);
-    lines << QStringLiteral("Space: %1 free of %2")
-                 .arg(slm::formatBytes(library.mount.freeBytes),
-                      slm::formatBytes(library.mount.totalBytes));
-    if (library.mount.totalBytes > 0) {
-        const quint64 usedBytes = library.mount.totalBytes - library.mount.freeBytes;
-        const int used = qBound(0, static_cast<int>((usedBytes * 100) / library.mount.totalBytes),
-                                100);
-        lines << QStringLiteral("Used: %1 of %2 (%3%)")
-                     .arg(slm::formatBytes(usedBytes),
-                          slm::formatBytes(library.mount.totalBytes))
-                     .arg(used);
-        lines << QStringLiteral("Usage: %1%% (bar: green below 80%%, amber 80–94%%, red 95%%+)")
-                     .arg(used);
+    if (!includeSpace) {
+        lines << QStringLiteral("Space: refreshing… (cached library data)");
+    } else {
+        lines << QStringLiteral("Space: %1 free of %2")
+                     .arg(slm::formatBytes(library.mount.freeBytes),
+                          slm::formatBytes(library.mount.totalBytes));
+        if (library.mount.totalBytes > 0) {
+            const quint64 usedBytes = library.mount.totalBytes - library.mount.freeBytes;
+            const int used = qBound(0, static_cast<int>((usedBytes * 100) / library.mount.totalBytes),
+                                    100);
+            lines << QStringLiteral("Used: %1 of %2 (%3%)")
+                         .arg(slm::formatBytes(usedBytes),
+                              slm::formatBytes(library.mount.totalBytes))
+                         .arg(used);
+            lines << QStringLiteral("Usage: %1% (bar: green below 80%, amber 80–94%, red 95%+)")
+                         .arg(used);
+        }
     }
     lines << QStringLiteral("Mount options: %1").arg(library.mount.options.join(QStringLiteral(", ")));
     if (library.mount.isWindowsCompatible()) {

@@ -9,9 +9,18 @@ and ordering described here; do not weaken them casually.
   processes.
 - The game is fully installed, not updating, validating, downloading or otherwise busy.
 - The destination is an existing Steam library registered in `libraryfolders.vdf`.
+- Both library directories and their `steamapps` subdirectories must exist. A missing
+  library cannot borrow the free-space reading of its parent filesystem. Cached capacity
+  stays hidden until a fresh scan completes.
 - The user has write access to both libraries and enough free space.
 - No destination game, manifest, shader cache, Workshop data, or **different** Proton prefix exists.
 - The destination filesystem can represent every filename (NTFS/exFAT/FAT32 checks run first).
+- FAT32 and exFAT destinations cannot preserve hard links. Planning blocks a component
+  when two or more names in its tree refer to the same regular file. A single name with an
+  additional link outside the tree can still be copied.
+- A moved Proton prefix is checked against its resolved destination filesystem. A Linux
+  prefix target can contain names that would be invalid on the Windows game drive. Special
+  files such as FIFOs block the move during planning.
 - The tool is not running as root.
 
 The planner records these as blockers and the executor rechecks the important ones immediately
@@ -20,12 +29,26 @@ Proton/Wine processes every 30 seconds; if one starts, the operation stops befor
 be resumed after it is closed. The GUI and CLI also hold a machine-wide advisory lock so two
 instances, including instances under different users, cannot modify libraries at the same time.
 
+Before copying, the executor probes exclusive rename support with temporary entries in the
+relevant directories. Directories require `RENAME_NOREPLACE`. A driver that lacks it will
+stop the move before copying. For regular metadata files the mover can create a hard link
+at the final name and unlink the staging name. A concurrent file at the final name blocks
+publication. Mount checks use fresh snapshots for each game, sync grouping and commit.
+
+## NTFS Doctor
+
+The Doctor resolves existing ancestors before creating a target. It rejects read-only,
+network, volatile, Windows and unrecognized targets. Hidden files and dangling symlinks
+count as data when checking the old directory. It stages a replacement link beside an
+existing link and renames it into place. Replacing an empty real directory requires
+`RENAME_EXCHANGE`. Without that operation the original directory stays in place.
+
 ## Move transaction
 
 ```
 Planned
   → copy game + prefix + shader/Workshop payload
-  → verify each component (full SHA-256 by default)
+  → sync each component before full SHA-256 verification (default)
   → sync destination filesystems
   → revalidate source manifest + library database + processes
   → write destination manifest atomically
@@ -41,6 +64,14 @@ types and sizes only, and cannot detect same-size corruption; the GUI and CLI la
 source manifest is removed only after the destination manifest is written and the library database
 is updated. Until that point the source installation remains valid.
 
+For full verification, the mover requests writeback on the destination filesystem before
+checking each copied, repaired or reused component. A reported sync error stops the move.
+The mover asks Linux to discard cached destination pages before reading the files. The
+filesystem may retain them, so a matching checksum cannot guarantee physical media readback.
+Full verification rereads the source on Windows-compatible, FUSE and unknown filesystems.
+It also rereads recently changed files to reduce the risk of missing two edits within the
+same filesystem timestamp interval. Both verification modes retain the final sync before committing the manifest.
+
 The executor also compares the bytes actually copied (or verified during a resume) with the planned
 component size. A size mismatch stops the move before the destination manifest or library database
 is written. Regular files are checked for identity and size before copying and for size and change
@@ -51,9 +82,12 @@ If the source changed, the mover preserves it and reports its location. The fing
 metadata, so it cannot catch every concurrent edit. Keep both libraries idle throughout the move.
 
 Before removing the source manifest, the mover reads both manifests and the updated database
-back from disk. Unexpected content stops cleanup. If source manifest removal fails, the mover
+back. Unexpected content stops cleanup. If source manifest removal fails, the mover
 tries to restore the original `libraryfolders.vdf` before removing the destination manifest.
 If restoration fails, both copies remain for recovery.
+
+After removing the source manifest, the mover syncs its parent directory. If that sync
+reports an error, the mover keeps the source payload and reports a cleanup warning.
 
 If cleanup fails after the source manifest is removed, the game is already registered and complete
 at the destination. Check for newer saves or other changes in the retained source files before
@@ -80,12 +114,21 @@ Each operation writes to `~/.local/state/steam-library-mover/operations/<opId>/`
 - `backup/libraryfolders.vdf` — original library database.
 - `backup/appmanifest_<appid>.acf` — original manifest.
 
+Keep the state directory on a filesystem that enforces Unix permissions. The mover
+checks mode 0600 before writing journal or backup data and stops if the filesystem
+cannot enforce it. This requirement applies to the state directory even when the game
+library is on a separate drive.
+
 Journal and log files are mode 0600. They contain local paths but no Steam credentials or
 environment data. After a move finishes, operations in a final state (`done`,
 `done-with-warnings`, `rolled-back`) are pruned to the 20 most recent. Unfinished, failed and
 cancelled operations are kept until Recovery resumes, rolls back or forgets them.
 
-New journals record the device and inode of each destination component created by the operation.
+The mover creates a temporary sibling for each new destination component, records its device
+and inode in the journal, then renames it into place without overwriting an existing path.
+An interruption before publication can leave an empty `.slm-stage-*` directory or a temporary
+metadata file beside the intended destination. Recovery does not delete unverified siblings.
+Once the final name appears, recovery can check it against the recorded identity.
 Recovery refuses a missing ownership record, a replaced component or an unexpected entry in a
 partial tree. The mover recognizes temporary names scoped to that operation. Device identities
 can change after remounting. If recovery refuses a path, keep both copies and inspect the log.
@@ -103,6 +146,8 @@ Rollback requires the original source manifest and checks any destination manife
 backup. Before removing a destination component, it checks that the source still has the planned
 byte count. The library database must match the backup or the exact result of applying this
 move to the backup. In the latter case, rollback restores the backup before removing any files.
+Rollback removes the destination manifest and syncs its parent directory before deleting
+destination payloads. A reported sync failure stops deletion and allows a retry.
 Unrelated database changes stop rollback. Preserve both copies and the journal for manual review
 if recovery reports a conflict. Open **Recovery → Open folder** to compare the journal and backup
 with the current manifest and `libraryfolders.vdf`. Restoring an old database over unrelated edits
@@ -160,7 +205,9 @@ and manifests cannot be left in a half-updated state.
 
 In a batch queue, each successful move refreshes the VDF snapshot before the next game so that the
 next manifest/VDF commit sees the updated library database. Free-space planning reserves the full
-batch requirement (including the safety margin) before queueing.
+batch requirement before queueing. Review recalculates the bytes and safety margin for
+each selected game on each affected filesystem when you change the selection. Keeping
+source backups removes the expected space savings from the estimate.
 
 ## Deletion safety
 
@@ -169,8 +216,12 @@ batch requirement (including the safety margin) before queueing.
 - Symlinks are unlinked, never followed.
 - Source payloads are renamed to a hidden trash name and then removed recursively without traversal
   through symlinks. Deletion is anchored at directory descriptors, opens children with `O_NOFOLLOW`,
-  and refuses to cross a mount boundary. If the quarantine rename fails, cleanup stops with a warning
-  instead of deleting in place.
+  and rejects changes of device, as does the initial tree scan. Same-device bind mounts
+  cannot be distinguished by this check. If the quarantine rename fails, cleanup stops
+  with a warning.
+- Cleanup can temporarily grant owner permissions on a directory owned by the current
+  user inside the removal tree. On failure it attempts to restore the original mode.
+  Opening an unreadable directory this way requires Linux `/proc/self/fd` access.
 - The compatdata library symlink itself is never removed.
 
 ## Known limitations

@@ -20,6 +20,12 @@ public:
                          const QMap<QString, quint64> &reservedBytes = {},
                          const std::function<bool()> &cancel = {});
 
+    static quint64 reserveBytesFor(quint64 bytes);
+    static QVector<Issue> recomputeBatchSpaceIssues(
+        QVector<MovePlan> &plans, QMap<QString, quint64> *bytesPerMount = nullptr,
+        QMap<QString, quint64> *requiredPerMount = nullptr,
+        QMap<QString, quint64> *freePerMount = nullptr);
+
     static bool validateComponentPaths(const MovePlan &plan, QString *error);
     static bool revalidate(const MovePlan &plan, const MountTable &mounts, QString *error = nullptr);
     static bool revalidateMountState(const MovePlan &plan, const MountTable &mounts,

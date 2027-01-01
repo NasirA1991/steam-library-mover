@@ -16,7 +16,18 @@ add_slm_test(tst_filetree)
 add_slm_test(tst_fileops)
 add_slm_test(tst_instance_lock)
 add_slm_test(tst_library)
+add_slm_test(tst_scanner)
+add_slm_test(tst_process_check)
+add_slm_test(tst_cli)
+add_dependencies(tst_cli steam-library-mover-cli)
+target_compile_definitions(tst_cli PRIVATE
+    SLM_CLI_BINARY="$<TARGET_FILE:steam-library-mover-cli>")
 add_slm_test(tst_mover)
+target_link_options(tst_mover PRIVATE -Wl,--wrap=statvfs)
+add_slm_test(tst_transferfaults)
+target_link_options(tst_transferfaults PRIVATE
+    -Wl,--wrap=ioctl,--wrap=pwrite,--wrap=lseek,--wrap=fsync
+    -Wl,--wrap=renameat2,--wrap=link,--wrap=fstatat,--wrap=syncfs,--wrap=posix_fadvise)
 add_slm_test(tst_doctor)
 add_executable(tst_scancache tst_scancache.cpp)
 target_link_libraries(tst_scancache PRIVATE slm_core Qt6::Test)

@@ -59,6 +59,11 @@
   </keywords>
 
   <releases>
+    <release version="0.3.2" date="2027-01-01">
+      <description>
+        <p>Improves interrupted transfer recovery, sparse file copying, Proton prefix checks and free space estimates when selecting games.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-30">
       <description>
         <p>Fixes shutdown delays caused by unrelated drives, keeps Recovery responsive during transfers and prevents a possible crash when a game menu is open during a library refresh.</p>

@@ -2,6 +2,7 @@
 #include "copyengine.h"
 
 #include "filetree.h"
+#include "mountinfo.h"
 
 #include "fileops.h"
 
@@ -11,12 +12,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QSet>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -72,14 +75,47 @@ QCryptographicHash makeSha256()
     return QCryptographicHash(QCryptographicHash::Sha256);
 }
 
-void addZeroBytes(QCryptographicHash *hash, quint64 count)
+bool consumeSparseHole(quint64 start, quint64 end, const CopyEngine::CancelFn &cancelled,
+                       const CopyEngine::PauseFn &paused, QCryptographicHash *hash,
+                       QString *error, const std::function<void(quint64)> &reportThrottled)
 {
-    static const QByteArray zeros(64 * 1024, '\0');
-    while (count > 0) {
-        const int chunk = static_cast<int>(std::min<quint64>(count, zeros.size()));
-        hash->addData(QByteArrayView(zeros.constData(), chunk));
-        count -= static_cast<quint64>(chunk);
+    if (end <= start)
+        return true;
+    if (!hash) {
+        if (cancelled && cancelled()) {
+            if (error)
+                *error = QStringLiteral("Cancelled by user");
+            return false;
+        }
+        if (!waitWhilePaused(cancelled, paused)) {
+            if (error)
+                *error = QStringLiteral("Cancelled by user");
+            return false;
+        }
+        reportThrottled(end);
+        return true;
     }
+
+    static const QByteArray zeros(64 * 1024, '\0');
+    quint64 cursor = start;
+    while (cursor < end) {
+        if (cancelled && cancelled()) {
+            if (error)
+                *error = QStringLiteral("Cancelled by user");
+            return false;
+        }
+        if (!waitWhilePaused(cancelled, paused)) {
+            if (error)
+                *error = QStringLiteral("Cancelled by user");
+            return false;
+        }
+        const quint64 chunk =
+            std::min<quint64>(end - cursor, static_cast<quint64>(zeros.size()));
+        hash->addData(QByteArrayView(zeros.constData(), static_cast<qsizetype>(chunk)));
+        cursor += chunk;
+        reportThrottled(cursor);
+    }
+    return true;
 }
 
 bool lstatPath(const QString &path, struct stat *st)
@@ -131,78 +167,94 @@ bool applyTimesAndMode(const QString &path, const FileEntry &entry, bool symlink
     return true;
 }
 
-bool copySparseExtents(int input, int output, quint64 size, const FileEntry &entry,
-                        const CopyEngine::ProgressFn &progress, qint64 baseBytes,
-                        const CopyEngine::CancelFn &cancelled, const CopyEngine::PauseFn &paused,
-                        std::vector<char> &buffer, QString *error, bool *supported,
-                        QCryptographicHash *hash)
+enum class SparseResult { Complete, Unsupported, Failed };
+
+SparseResult copySparseExtents(int input, int output, quint64 size, const FileEntry &entry,
+                               const std::function<void(quint64)> &emitProgress, qint64 baseBytes,
+                               const CopyEngine::CancelFn &cancelled, const CopyEngine::PauseFn &paused,
+                               std::vector<char> &buffer, QString *error,
+                               QCryptographicHash *hash)
 {
-    *supported = false;
+    QElapsedTimer timer;
+    timer.start();
+    auto reportThrottled = [&](quint64 fileOffset) {
+        if (!emitProgress || timer.elapsed() < kProgressIntervalMs)
+            return;
+        emitProgress(static_cast<quint64>(baseBytes) + fileOffset);
+        timer.restart();
+    };
+
     off_t position = 0;
     while (position < static_cast<off_t>(size)) {
         if (cancelled && cancelled()) {
             if (error)
                 *error = QStringLiteral("Cancelled by user");
-            return false;
+            return SparseResult::Failed;
         }
         if (!waitWhilePaused(cancelled, paused)) {
             if (error)
                 *error = QStringLiteral("Cancelled by user");
-            return false;
+            return SparseResult::Failed;
         }
 
         errno = 0;
         const off_t data = ::lseek(input, position, SEEK_DATA);
         if (data < 0) {
             if (errno == ENXIO) {
-                if (hash)
-                    addZeroBytes(hash, size - static_cast<quint64>(position));
-                *supported = true;
-                return true;
+                if (!consumeSparseHole(static_cast<quint64>(position), size, cancelled, paused,
+                                       hash, error, reportThrottled)) {
+                    return SparseResult::Failed;
+                }
+                return SparseResult::Complete;
             }
-            if (errno == EINVAL) {
-                // The source filesystem does not expose holes. Fall back to a
-                // normal sequential copy.
-                return false;
-            }
+            if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)
+                return SparseResult::Unsupported;
             if (error)
                 *error = QStringLiteral("Cannot inspect sparse extents in %1: %2")
                              .arg(entry.relativePath, errnoString());
-            return false;
+            return SparseResult::Failed;
         }
         if (data >= static_cast<off_t>(size)) {
-            if (hash)
-                addZeroBytes(hash, size - static_cast<quint64>(position));
-            *supported = true;
-            return true;
+            if (!consumeSparseHole(static_cast<quint64>(position), size, cancelled, paused,
+                                   hash, error, reportThrottled)) {
+                return SparseResult::Failed;
+            }
+            return SparseResult::Complete;
         }
-        if (hash && data > position)
-            addZeroBytes(hash, static_cast<quint64>(data - position));
 
         errno = 0;
         off_t hole = ::lseek(input, data, SEEK_HOLE);
         if (hole < 0) {
-            if (errno == EINVAL)
-                return false;
+            if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)
+                return SparseResult::Unsupported;
             if (error)
                 *error = QStringLiteral("Cannot inspect sparse extents in %1: %2")
                              .arg(entry.relativePath, errnoString());
-            return false;
+            return SparseResult::Failed;
         }
+        if (hole <= data)
+            return SparseResult::Unsupported;
         if (hole > static_cast<off_t>(size))
             hole = static_cast<off_t>(size);
+
+        if (data > position) {
+            if (!consumeSparseHole(static_cast<quint64>(position), static_cast<quint64>(data),
+                                   cancelled, paused, hash, error, reportThrottled)) {
+                return SparseResult::Failed;
+            }
+        }
 
         off_t cursor = data;
         while (cursor < hole) {
             if (cancelled && cancelled()) {
                 if (error)
                     *error = QStringLiteral("Cancelled by user");
-                return false;
+                return SparseResult::Failed;
             }
             if (!waitWhilePaused(cancelled, paused)) {
                 if (error)
                     *error = QStringLiteral("Cancelled by user");
-                return false;
+                return SparseResult::Failed;
             }
             const size_t wanted = std::min(buffer.size(), static_cast<size_t>(hole - cursor));
             const ssize_t read = ::pread(input, buffer.data(), wanted, cursor);
@@ -211,13 +263,13 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
                     continue;
                 if (error)
                     *error = QStringLiteral("Cannot read %1: %2").arg(entry.relativePath, errnoString());
-                return false;
+                return SparseResult::Failed;
             }
             if (read == 0) {
                 if (error)
                     *error = QStringLiteral("Unexpected end of file while copying %1")
                                  .arg(entry.relativePath);
-                return false;
+                return SparseResult::Failed;
             }
             if (hash)
                 hash->addData(QByteArrayView(buffer.data(), read));
@@ -227,26 +279,25 @@ bool copySparseExtents(int input, int output, quint64 size, const FileEntry &ent
                 const ssize_t result = ::pwrite(output, buffer.data() + written,
                                                 static_cast<size_t>(read - written),
                                                 cursor + written);
-                if (result < 0) {
+                if (result <= 0) {
+                    if (result == 0)
+                        errno = EIO;
                     if (errno == EINTR)
                         continue;
                     if (error)
                         *error = QStringLiteral("Cannot write %1: %2")
                                      .arg(entry.relativePath, errnoString());
-                    return false;
+                    return SparseResult::Failed;
                 }
                 written += result;
             }
             cursor += read;
+            reportThrottled(static_cast<quint64>(cursor));
         }
         position = hole;
-        *supported = true;
-        if (progress) {
-            progress(static_cast<quint64>(baseBytes + static_cast<qint64>(position)),
-                     entry.relativePath);
-        }
+        reportThrottled(static_cast<quint64>(position));
     }
-    return true;
+    return SparseResult::Complete;
 }
 
 bool copyRegularFile(const QString &source, const QString &destination, const FileEntry &entry,
@@ -293,11 +344,20 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
 
     QCryptographicHash sourceHash = makeSha256();
     const bool wantHash = hashOut != nullptr;
-    if (hashOut)
+    if (hashOut) {
         *hashOut = CopyEngine::FileHash{};
+        hashOut->readStartSec = std::time(nullptr);
+    }
 
     bool ok = true;
     bool cloned = false;
+    quint64 progressFloor = static_cast<quint64>(*bytesCopied);
+    auto emitProgress = [&](quint64 totalBytes) {
+        if (!progress || totalBytes < progressFloor)
+            return;
+        progressFloor = totalBytes;
+        progress(totalBytes, entry.relativePath);
+    };
     // On copy-on-write filesystems (Btrfs, XFS with reflinks, ...), cloning the
     // extents is dramatically faster than reading and rewriting every byte and
     // still produces a fully independent destination file. Cross-filesystem
@@ -313,14 +373,17 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                     *error = QStringLiteral("Reflink clone produced an unexpected size for %1")
                                  .arg(source);
                 ok = false;
-            } else if (progress) {
-                progress(static_cast<quint64>(*bytesCopied), entry.relativePath);
+            } else {
+                emitProgress(static_cast<quint64>(*bytesCopied));
             }
         } else {
             // Not a reflink-capable destination. Make sure a failed ioctl did
             // not leave a partially-created extent before the normal copy loop.
-            (void)::ftruncate(output, 0);
-            (void)::lseek(output, 0, SEEK_SET);
+            if (::ftruncate(output, 0) != 0 || ::lseek(output, 0, SEEK_SET) != 0) {
+                if (error)
+                    *error = QStringLiteral("Cannot reset %1: %2").arg(temporary, errnoString());
+                ok = false;
+            }
         }
     } else {
         ok = false;
@@ -334,11 +397,13 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
             buffer.resize(static_cast<size_t>(kBufferSize));
         if (static_cast<quint64>(inputStat.st_blocks) * 512 < entry.size) {
             const qint64 baseBytes = *bytesCopied;
-            bool supported = false;
-            const bool copied = copySparseExtents(input, output, entry.size, entry, progress,
+            const std::function<void(quint64)> sparseProgress =
+                progress ? std::function<void(quint64)>(emitProgress)
+                         : std::function<void(quint64)>{};
+            const auto copied = copySparseExtents(input, output, entry.size, entry, sparseProgress,
                                                   baseBytes, cancelled, paused, buffer, error,
-                                                  &supported, wantHash ? &sourceHash : nullptr);
-            if (copied && supported) {
+                                                  wantHash ? &sourceHash : nullptr);
+            if (copied == SparseResult::Complete) {
                 if (::ftruncate(output, static_cast<off_t>(entry.size)) != 0) {
                     if (error)
                         *error = QStringLiteral("Cannot size sparse destination %1: %2")
@@ -348,14 +413,16 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
                     *bytesCopied += static_cast<qint64>(entry.size);
                     sparseCopied = true;
                 }
-            } else if (ok) {
-                // The sparse path did not complete (unsupported, or it failed
-                // partway after writing some extents). Remove whatever was
-                // written and reset the hash before falling back to a normal
-                // copy, otherwise the cached source hash would contain stale
-                // extents and full verification would fail on a correct copy.
-                (void)::ftruncate(output, 0);
-                (void)::lseek(output, 0, SEEK_SET);
+            } else if (copied == SparseResult::Failed) {
+                ok = false;
+            } else {
+                // Extent probes change the input offset, even with positional I/O.
+                if (::lseek(input, 0, SEEK_SET) != 0 || ::ftruncate(output, 0) != 0
+                    || ::lseek(output, 0, SEEK_SET) != 0) {
+                    if (error)
+                        *error = QStringLiteral("Cannot restart copy of %1: %2").arg(source, errnoString());
+                    ok = false;
+                }
                 sourceHash.reset();
             }
         }
@@ -409,10 +476,16 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
             sourceHash.addData(QByteArrayView(buffer.data(), read));
         *bytesCopied += read;
         if (timer.elapsed() >= kProgressIntervalMs) {
-            if (progress)
-                progress(static_cast<quint64>(*bytesCopied), entry.relativePath);
+            emitProgress(static_cast<quint64>(*bytesCopied));
             timer.restart();
         }
+    }
+
+    struct stat writtenStat {};
+    if (ok && (::fstat(output, &writtenStat) != 0 || writtenStat.st_size != inputStat.st_size)) {
+        if (error)
+            *error = QStringLiteral("Cannot confirm copied size for %1").arg(source);
+        ok = false;
     }
 
     struct stat sourceStat {};
@@ -476,8 +549,8 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
         ::unlink(temporaryName.constData());
     }
 
-    if (ok && progress)
-        progress(static_cast<quint64>(*bytesCopied), entry.relativePath);
+    if (ok)
+        emitProgress(static_cast<quint64>(*bytesCopied));
     if (hashOut && ok && !cloned) {
         hashOut->sha256 = sourceHash.result();
         hashOut->size = static_cast<quint64>(sourceStat.st_size);
@@ -493,13 +566,34 @@ bool copyRegularFile(const QString &source, const QString &destination, const Fi
 
 bool destinationMatches(const FileEntry &entry, const struct stat &st)
 {
-    return S_ISREG(st.st_mode) && static_cast<quint64>(st.st_size) == entry.size
+    return S_ISREG(st.st_mode)
+        && !(static_cast<quint64>(st.st_dev) == entry.device
+             && static_cast<quint64>(st.st_ino) == entry.inode)
+        && static_cast<quint64>(st.st_size) == entry.size
         && st.st_mtim.tv_sec == entry.mtimeSec && st.st_mtim.tv_nsec == entry.mtimeNsec;
+}
+
+bool pathHasDirectoryAncestor(const QString &candidate, quint64 targetDev, quint64 targetIno)
+{
+    QString current = QDir::cleanPath(QFileInfo(candidate).absoluteFilePath());
+    for (;;) {
+        struct stat st {};
+        if (::stat(QFile::encodeName(current).constData(), &st) == 0 && isDirectory(st)
+            && static_cast<quint64>(st.st_dev) == targetDev
+            && static_cast<quint64>(st.st_ino) == targetIno) {
+            return true;
+        }
+        const QString parent = QFileInfo(current).absolutePath();
+        if (parent == current)
+            break;
+        current = parent;
+    }
+    return false;
 }
 
 bool hashFile(const QString &path, QByteArray *result, QString *error,
               const CopyEngine::CancelFn &cancelled,
-              const std::function<void(qint64)> &progress = {})
+              const std::function<void(qint64)> &progress, bool discardCache = false)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -507,6 +601,9 @@ bool hashFile(const QString &path, QByteArray *result, QString *error,
             *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
         return false;
     }
+    // Best effort only. The filesystem may retain clean pages.
+    if (discardCache)
+        (void)::posix_fadvise(file.handle(), 0, 0, POSIX_FADV_DONTNEED);
     QCryptographicHash hash = makeSha256();
     while (!file.atEnd()) {
         if (cancelled && cancelled()) {
@@ -589,6 +686,9 @@ bool trustedCachedHash(const QString &sourcePath, const FileEntry &entry,
         return false;
     const auto it = sourceHashes->constFind(entry.relativePath);
     if (it == sourceHashes->constEnd() || it->sha256.size() != 32
+        // Two same-size writes in one timestamp tick can share both times.
+        // Require two complete seconds of stability before the first read.
+        || it->readStartSec <= 0 || it->ctimeSec >= it->readStartSec - 2
         || it->size != entry.size || it->mtimeSec != entry.mtimeSec
         || it->mtimeNsec != entry.mtimeNsec)
         return false;
@@ -620,7 +720,7 @@ bool verifyHashedFile(const VerifyJob &job, VerifyProgressState &state,
     QByteArray destinationHash;
     if (job.hasCached) {
         state.cachedFiles.fetch_add(1, std::memory_order_relaxed);
-        if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress)) {
+        if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress, true)) {
             state.fail(hashError);
             return false;
         }
@@ -637,7 +737,7 @@ bool verifyHashedFile(const VerifyJob &job, VerifyProgressState &state,
         state.fail(hashError);
         return false;
     }
-    if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress)) {
+    if (!hashFile(job.destinationPath, &destinationHash, &hashError, cancelled, destProgress, true)) {
         state.fail(hashError);
         return false;
     }
@@ -735,6 +835,26 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
             *error = tree.error;
         return false;
     }
+
+    if (pathHasDirectoryAncestor(destination, tree.rootDevice, tree.rootInode)) {
+        if (error) {
+            *error = QStringLiteral("Refusing to copy %1 into overlapping destination %2")
+                         .arg(source, destination);
+        }
+        return false;
+    }
+    struct stat existingDest {};
+    if (::stat(QFile::encodeName(destination).constData(), &existingDest) == 0
+        && isDirectory(existingDest)
+        && pathHasDirectoryAncestor(source, static_cast<quint64>(existingDest.st_dev),
+                                    static_cast<quint64>(existingDest.st_ino))) {
+        if (error) {
+            *error = QStringLiteral("Refusing to copy %1 into ancestor destination %2")
+                         .arg(source, destination);
+        }
+        return false;
+    }
+
     if (!ensureDestinationDirectory(destination, error))
         return false;
 
@@ -761,7 +881,30 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
         const FileEntry *entry = nullptr;
     };
 
-    QHash<QString, QString> hardLinks;
+    struct HardLinkTarget
+    {
+        QString path;
+        quint64 device = 0;
+        quint64 inode = 0;
+    };
+
+    QHash<quint64, HardLinkTarget> hardLinks;
+    QSet<quint64> sourceFileInodes;
+    bool sourceFileInodesBuilt = false;
+    auto isSourceFileInode = [&](const struct stat &st) {
+        if (static_cast<quint64>(st.st_dev) != tree.rootDevice)
+            return false;
+        if (!sourceFileInodesBuilt) {
+            sourceFileInodesBuilt = true;
+            sourceFileInodes.reserve(tree.fileCount);
+            for (const FileEntry &sourceEntry : tree.entries) {
+                if (sourceEntry.type == FileEntryType::File)
+                    sourceFileInodes.insert(sourceEntry.inode);
+            }
+        }
+        return sourceFileInodes.contains(static_cast<quint64>(st.st_ino));
+    };
+
     QVector<CopyJob> copyJobs;
     qint64 copyJobBytes = 0;
     qint64 bytesCopied = 0;
@@ -788,6 +931,17 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
                 if (!isDirectory(st)) {
                     if (error)
                         *error = QStringLiteral("Destination is not a directory: %1").arg(destPath);
+                    ok = false;
+                    break;
+                }
+                if ((static_cast<quint64>(st.st_dev) == tree.rootDevice
+                     && static_cast<quint64>(st.st_ino) == tree.rootInode)
+                    || (static_cast<quint64>(st.st_dev) == entry.device
+                        && static_cast<quint64>(st.st_ino) == entry.inode)) {
+                    if (error) {
+                        *error = QStringLiteral("Refusing to copy into source directory: %1")
+                                     .arg(destPath);
+                    }
                     ok = false;
                     break;
                 }
@@ -838,12 +992,6 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
         case FileEntryType::File: {
             struct stat st {};
             const bool exists = lstatPath(destPath, &st);
-            if (exists && destinationMatches(entry, st)) {
-                bytesCopied += static_cast<qint64>(entry.size);
-                if (progress)
-                    progress(static_cast<quint64>(bytesCopied), entry.relativePath);
-                break;
-            }
             if (exists && S_ISDIR(st.st_mode)) {
                 if (error)
                     *error = QStringLiteral("Refusing to replace directory %1").arg(destPath);
@@ -852,18 +1000,30 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
             }
 
             if (entry.linkCount <= 1) {
+                if (exists && destinationMatches(entry, st) && !isSourceFileInode(st)) {
+                    bytesCopied += static_cast<qint64>(entry.size);
+                    if (progress)
+                        progress(static_cast<quint64>(bytesCopied), entry.relativePath);
+                    break;
+                }
                 copyJobs.append({source + QLatin1Char('/') + entry.relativePath, destPath, &entry});
                 copyJobBytes += static_cast<qint64>(entry.size);
                 break;
             }
 
-            const QString inodeKey = QStringLiteral("%1:%2").arg(entry.device).arg(entry.inode);
-            if (hardLinks.contains(inodeKey)) {
-                const QString existing = hardLinks.value(inodeKey);
+            const quint64 inodeKey = entry.inode;
+            const auto existingLink = hardLinks.constFind(inodeKey);
+            if (existingLink != hardLinks.constEnd()) {
+                if (exists && S_ISREG(st.st_mode)
+                    && static_cast<quint64>(st.st_dev) == existingLink->device
+                    && static_cast<quint64>(st.st_ino) == existingLink->inode) {
+                    break;
+                }
                 const QString temporary = QFileInfo(destPath).absolutePath()
                     + QStringLiteral("/.slm-link-") + operationId + QLatin1Char('-') + fsutil::uniqueSuffix();
                 const QByteArray temporaryName = QFile::encodeName(temporary);
-                if (::link(QFile::encodeName(existing).constData(), temporaryName.constData()) != 0) {
+                if (::link(QFile::encodeName(existingLink->path).constData(),
+                           temporaryName.constData()) != 0) {
                     if (error)
                         *error = QStringLiteral("Cannot create hard link %1: %2")
                                      .arg(destPath, errnoString());
@@ -881,6 +1041,15 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
                 break;
             }
 
+            if (exists && destinationMatches(entry, st) && !isSourceFileInode(st)) {
+                hardLinks.insert(inodeKey, {destPath, static_cast<quint64>(st.st_dev),
+                                            static_cast<quint64>(st.st_ino)});
+                bytesCopied += static_cast<qint64>(entry.size);
+                if (progress)
+                    progress(static_cast<quint64>(bytesCopied), entry.relativePath);
+                break;
+            }
+
             FileHash sourceHash;
             if (!copyRegularFile(source + QLatin1Char('/') + entry.relativePath, destPath, entry,
                                  progress, &bytesCopied, cancelled, paused, copyBuffer, error,
@@ -890,8 +1059,16 @@ bool CopyEngine::copyTree(const QString &source, const QString &destination,
             }
             if (sourceHashes && !sourceHash.sha256.isEmpty())
                 sourceHashes->insert(entry.relativePath, sourceHash);
-            if (entry.linkCount > 1)
-                hardLinks.insert(inodeKey, destPath);
+            struct stat copiedSt {};
+            if (!lstatPath(destPath, &copiedSt) || !S_ISREG(copiedSt.st_mode)) {
+                if (error)
+                    *error = QStringLiteral("Cannot inspect copied file %1: %2")
+                                 .arg(destPath, errnoString());
+                ok = false;
+                break;
+            }
+            hardLinks.insert(inodeKey, {destPath, static_cast<quint64>(copiedSt.st_dev),
+                                        static_cast<quint64>(copiedSt.st_ino)});
             break;
         }
         case FileEntryType::Other:
@@ -1073,6 +1250,17 @@ bool CopyEngine::verifyTree(const QString &source, const QString &destination, b
         if (error)
             *error = destTree.error;
         return false;
+    }
+
+    // A scan rejects cross-device entries, so one lookup covers the tree.
+    // On Windows filesystems, FUSE and unknown mounts always reread the source.
+    if (fullHash && sourceHashes && !sourceHashes->isEmpty()) {
+        const auto mounts = MountTable::load();
+        const QString type = mounts.isValid() ? mounts.forPath(source).fsType : QString();
+        if (type != QStringLiteral("ext4") && type != QStringLiteral("xfs")
+            && type != QStringLiteral("btrfs") && type != QStringLiteral("f2fs")
+            && type != QStringLiteral("tmpfs") && type != QStringLiteral("zfs"))
+            sourceHashes = nullptr;
     }
 
     QVector<VerifyJob> hashJobs;

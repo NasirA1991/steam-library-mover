@@ -30,14 +30,48 @@
 
 #include <algorithm>
 
+namespace {
+
+QString mountKeyForPath(const QMap<QString, quint64> &mounts, const QString &path)
+{
+    QString best;
+    for (auto it = mounts.constBegin(); it != mounts.constEnd(); ++it) {
+        const QString &mountPoint = it.key();
+        const bool match = mountPoint == QStringLiteral("/")
+            || path == mountPoint
+            || path.startsWith(mountPoint + QLatin1Char('/'));
+        if (match && mountPoint.size() > best.size())
+            best = mountPoint;
+    }
+    return best;
+}
+
+QStringList issueKey(const slm::Issue &issue)
+{
+    return {QString::number(static_cast<int>(issue.severity)), issue.code, issue.message,
+            issue.detail};
+}
+
+slm::Issue makeSourceBackupWarning()
+{
+    return {slm::Severity::Warning, QStringLiteral("source-backup"),
+            QStringLiteral("Source payload will be kept as a hidden backup"),
+            QStringLiteral("The game is registered at the destination, but the source folder "
+                           "and prefix are renamed to .slm-backup-* and not deleted. Remove "
+                           "them manually when you no longer need the backup.")};
+}
+
+} // namespace
+
 ReviewDialog::ReviewDialog(const QVector<slm::MovePlan> &plans, const QString &destinationName,
                            quint64 destinationFree, quint64 destinationTotal,
                            const QHash<QString, QString> &sourceNames,
                            const slm::MoveOptions &options, QWidget *parent)
     : QDialog(parent), m_plans(plans), m_destinationName(destinationName),
       m_destinationFree(destinationFree), m_destinationTotal(destinationTotal),
-      m_sourceNames(sourceNames), m_options(options), m_summary(buildSummary(plans))
+      m_sourceNames(sourceNames), m_options(options)
 {
+    m_summary = buildSummary(m_plans);
     buildUi();
     updateReview();
 }
@@ -46,9 +80,18 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
 {
     Summary result;
     result.gameCount = plans.size();
-    QSet<QString> issueSeen;
-    QSet<QString> blockerSeen;
-    for (const slm::MovePlan &plan : plans) {
+    const bool keepBackup = m_keepBackup ? m_keepBackup->isChecked() : m_options.keepSourceBackup;
+
+    QVector<slm::MovePlan> recomputed = plans;
+    const QVector<slm::Issue> spaceBlockers = slm::MovePlanner::recomputeBatchSpaceIssues(
+        recomputed, &result.bytesPerMount, &result.requiredPerMount, &result.freePerMount);
+    QSet<QStringList> batchSpaceKeys;
+    for (const slm::Issue &issue : spaceBlockers)
+        batchSpaceKeys.insert(issueKey(issue));
+
+    QSet<QStringList> issueSeen;
+    bool sawSourceBackupWarning = false;
+    for (const slm::MovePlan &plan : recomputed) {
         result.ntfsWarning = result.ntfsWarning || slm::hasWindowsFilesystemWarning(plan);
         result.totalBytes += plan.totalBytes;
         result.payloadBytes += plan.game.sizeOnDisk;
@@ -57,21 +100,26 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
         if (!result.sources.contains(sourceName))
             result.sources.append(sourceName);
         for (const slm::Issue &issue : plan.issues) {
-            const QString key = QStringLiteral("%1|%2|%3")
-                                    .arg(static_cast<int>(issue.severity))
-                                    .arg(issue.code, issue.detail);
+            if (issue.code == QStringLiteral("source-backup")) {
+                if (!keepBackup)
+                    continue;
+                sawSourceBackupWarning = true;
+            }
+            QStringList key = issueKey(issue);
+            // The planner attaches a shared space blocker to every affected game.
+            const bool queueIssue = recomputed.size() > 1 && batchSpaceKeys.contains(key);
+            if (!queueIssue)
+                key.append(QString::number(plan.game.appId));
             if (issueSeen.contains(key))
                 continue;
             issueSeen.insert(key);
             if (issue.isBlocker() && issue.code != QStringLiteral("windows-filesystem-ack")) {
                 result.anyBlocker = true;
-                if (!blockerSeen.contains(key)) {
-                    blockerSeen.insert(key);
-                    result.blockers.append(issue);
-                }
+                result.blockers.append(issue);
             }
+            const QString subject = queueIssue ? QStringLiteral("Selected queue") : plan.game.name;
             result.issueText << QStringLiteral("%1 — %2: %3%4")
-                                    .arg(plan.game.name,
+                                    .arg(subject,
                                          issue.isBlocker() ? QStringLiteral("BLOCKER")
                                                            : QStringLiteral("Warning"),
                                          issue.message,
@@ -79,6 +127,58 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
                                              ? QString()
                                              : QStringLiteral(" (%1)").arg(issue.detail));
         }
+    }
+    if (keepBackup && !recomputed.isEmpty() && !sawSourceBackupWarning) {
+        const slm::Issue backup = makeSourceBackupWarning();
+        const QString subject = recomputed.size() > 1
+            ? QStringLiteral("Selected queue")
+            : recomputed.first().game.name;
+        result.issueText << QStringLiteral("%1 — Warning: %2 (%3)")
+                                .arg(subject, backup.message, backup.detail);
+    }
+
+    if (recomputed.isEmpty()) {
+        result.destFreeBytes = m_destinationFree;
+        result.destAfterBytes = m_destinationFree;
+    } else {
+        const QString destMountKey =
+            mountKeyForPath(result.bytesPerMount, recomputed.first().destLibraryPath);
+        result.destWriteBytes = !destMountKey.isEmpty()
+            ? result.bytesPerMount.value(destMountKey, 0)
+            : result.totalBytes;
+        quint64 fallbackRequired = 0;
+        for (const slm::MovePlan &plan : recomputed) {
+            if (plan.totalBytes > 0) {
+                fallbackRequired +=
+                    plan.totalBytes + slm::MovePlanner::reserveBytesFor(plan.totalBytes);
+            }
+        }
+        result.destRequiredBytes = !destMountKey.isEmpty()
+            ? result.requiredPerMount.value(destMountKey, 0)
+            : fallbackRequired;
+        result.destFreeBytes = (!destMountKey.isEmpty() && result.freePerMount.contains(destMountKey))
+            ? result.freePerMount.value(destMountKey)
+            : m_destinationFree;
+        quint64 sameMountRecovered = 0;
+        bool allSameMount = true;
+        for (const slm::MovePlan &plan : recomputed) {
+            const bool sameMount = !plan.snapshot.sourceMountId.isEmpty()
+                && plan.snapshot.sourceMountId != QStringLiteral("0")
+                && plan.snapshot.sourceMountId == plan.snapshot.destinationMountId;
+            allSameMount = allSameMount && sameMount;
+            if (!keepBackup && sameMount) {
+                sameMountRecovered += !destMountKey.isEmpty()
+                    ? plan.bytesPerMount.value(destMountKey, 0)
+                    : plan.totalBytes;
+            }
+        }
+        result.sameMountOnly = allSameMount;
+        const quint64 netDestBytes = result.destWriteBytes > sameMountRecovered
+            ? result.destWriteBytes - sameMountRecovered
+            : 0;
+        result.destAfterBytes = result.destFreeBytes > netDestBytes
+            ? result.destFreeBytes - netDestBytes
+            : 0;
     }
 
     const auto blockerRank = [](const slm::Issue &issue) {
@@ -98,6 +198,7 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
                      });
     bool hasCaseCollision = false;
     bool hasReadOnly = false;
+    bool hasInsufficientSpace = false;
     for (const slm::Issue &issue : result.blockers) {
         if (issue.code.startsWith(QStringLiteral("ntfs-case-collision")))
             hasCaseCollision = true;
@@ -107,6 +208,8 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
             || issue.code == QStringLiteral("destination-not-writable")) {
             hasReadOnly = true;
         }
+        if (issue.code == QStringLiteral("insufficient-space"))
+            hasInsufficientSpace = true;
     }
     if (hasCaseCollision) {
         result.guidance << QStringLiteral(
@@ -118,6 +221,10 @@ ReviewDialog::Summary ReviewDialog::buildSummary(const QVector<slm::MovePlan> &p
         result.guidance << QStringLiteral(
             "A source or destination library is mounted read-only. Remount it read-write with "
             "the correct uid/gid before moving.");
+    }
+    if (hasInsufficientSpace && m_plans.size() > 1) {
+        result.guidance << QStringLiteral(
+            "Uncheck one or more games above or free space on the affected filesystem to continue.");
     }
     if (result.guidance.isEmpty() && result.anyBlocker) {
         result.guidance
@@ -205,40 +312,72 @@ void ReviewDialog::updateReview()
     m_sourceTitle->setText(m_summary.sources.join(QStringLiteral(" + ")));
     m_destinationMeta->setText(
         QStringLiteral("%1 free of %2 · ~%3 after")
-            .arg(slm::formatBytes(m_destinationFree), slm::formatBytes(m_destinationTotal),
-                 slm::formatBytes(m_destinationFree > m_summary.totalBytes
-                                      ? m_destinationFree - m_summary.totalBytes
-                                      : 0)));
+            .arg(slm::formatBytes(m_summary.destFreeBytes), slm::formatBytes(m_destinationTotal),
+                 slm::formatBytes(m_summary.destAfterBytes)));
     m_total->setText(QStringLiteral("<span style='color:%1'>Total payload</span> &nbsp; "
                                    "<b>%2</b>")
                         .arg(muted, m_summary.payloadBytes == 0
                                         ? QStringLiteral("unknown")
                                         : slm::formatBytes(m_summary.payloadBytes)));
     m_spaceNeeded->setText(slm::formatBytes(m_summary.totalBytes));
-    m_spaceNeededNote->setText(QStringLiteral("payload + prefix/shadercache"));
-    const quint64 after = m_destinationFree > m_summary.totalBytes
-        ? m_destinationFree - m_summary.totalBytes
-        : 0;
-    m_spaceAfter->setText(QStringLiteral("~%1 free").arg(slm::formatBytes(after)));
-    m_spaceAfterNote->setText(
-        QStringLiteral("source recovers ~%1").arg(slm::formatBytes(m_summary.totalBytes)));
+    if (m_summary.requiredPerMount.size() > 1) {
+        QStringList perMount;
+        for (auto it = m_summary.requiredPerMount.constBegin();
+             it != m_summary.requiredPerMount.constEnd(); ++it) {
+            perMount << QStringLiteral("%1: %2")
+                            .arg(it.key(), slm::formatBytes(it.value()));
+        }
+        m_spaceNeededNote->setText(
+            QStringLiteral("incl. safety reserve (%1)").arg(perMount.join(QStringLiteral("; "))));
+    } else if (m_summary.destRequiredBytes > 0) {
+        m_spaceNeededNote->setText(
+            QStringLiteral("%1 incl. safety reserve · payload + prefix/shadercache")
+                .arg(slm::formatBytes(m_summary.destRequiredBytes)));
+    } else {
+        m_spaceNeededNote->setText(QStringLiteral("payload + prefix/shadercache"));
+    }
+    m_spaceAfter->setText(QStringLiteral("~%1 free").arg(slm::formatBytes(m_summary.destAfterBytes)));
+    if (m_summary.gameCount == 0) {
+        m_spaceAfterNote->setText(QStringLiteral("no games selected"));
+    } else if (m_keepBackup->isChecked()) {
+        m_spaceAfterNote->setText(
+            QStringLiteral("source space kept for backups (~%1 not freed)")
+                .arg(slm::formatBytes(m_summary.totalBytes)));
+    } else if (m_summary.sameMountOnly) {
+        m_spaceAfterNote->setText(
+            QStringLiteral("same drive: recovers ~%1 after cleanup")
+                .arg(slm::formatBytes(m_summary.totalBytes)));
+    } else {
+        m_spaceAfterNote->setText(
+            QStringLiteral("source recovers ~%1").arg(slm::formatBytes(m_summary.totalBytes)));
+    }
     updateEnabled(m_summary);
 }
 
 QVector<slm::MovePlan> ReviewDialog::acceptedPlans() const
 {
     QVector<slm::MovePlan> plans = selectedPlans();
+    slm::MovePlanner::recomputeBatchSpaceIssues(plans);
     const bool acknowledged = m_summary.ntfsWarning && m_ack->isChecked();
+    const bool keepBackup = m_keepBackup->isChecked();
     for (slm::MovePlan &plan : plans) {
         plan.options.fullVerify = m_fullVerify->isChecked();
         plan.options.allowNtfsNative = acknowledged;
-        plan.options.keepSourceBackup = m_keepBackup->isChecked();
-        if (acknowledged) {
-            for (int i = plan.issues.size() - 1; i >= 0; --i) {
-                if (plan.issues.at(i).code == QStringLiteral("windows-filesystem-ack"))
+        plan.options.keepSourceBackup = keepBackup;
+        bool hasBackupWarning = false;
+        for (int i = plan.issues.size() - 1; i >= 0; --i) {
+            const QString &code = plan.issues.at(i).code;
+            if (acknowledged && code == QStringLiteral("windows-filesystem-ack")) {
+                plan.issues.removeAt(i);
+            } else if (code == QStringLiteral("source-backup")) {
+                if (!keepBackup)
                     plan.issues.removeAt(i);
+                else
+                    hasBackupWarning = true;
             }
         }
+        if (keepBackup && !hasBackupWarning)
+            plan.issues.append(makeSourceBackupWarning());
     }
     return plans;
 }
@@ -449,10 +588,13 @@ void ReviewDialog::buildUi()
     addSpace(QStringLiteral("NEEDED DURING COPY"), slm::formatBytes(m_summary.totalBytes),
              QStringLiteral("payload + prefix/shadercache"), &m_spaceNeeded,
              &m_spaceNeededNote);
+    m_spaceNeeded->setObjectName(QStringLiteral("spaceNeeded"));
     addSpace(QStringLiteral("AFTER CLEANUP"),
              QStringLiteral("~%1 free").arg(slm::formatBytes(m_destinationFree)),
              QStringLiteral("source recovers ~%1").arg(slm::formatBytes(m_summary.totalBytes)),
              &m_spaceAfter, &m_spaceAfterNote);
+    m_spaceAfter->setObjectName(QStringLiteral("spaceAfter"));
+    m_spaceAfterNote->setObjectName(QStringLiteral("spaceAfterNote"));
     layout->addWidget(spaceBox);
 
     auto *method = new QLabel(
@@ -514,12 +656,14 @@ void ReviewDialog::buildUi()
 
     m_keepBackup = new QCheckBox(
         QStringLiteral("Keep a source backup (hidden .slm-backup-* folders)"), body);
+    m_keepBackup->setObjectName(QStringLiteral("keepSourceBackup"));
     m_keepBackup->setChecked(m_options.keepSourceBackup);
     layout->addWidget(m_keepBackup);
     m_ack = new QCheckBox(
         QStringLiteral("I understand the destination is a Windows-compatible filesystem; "
                        "native Linux games may not run there. (Required for this destination.)"),
         body);
+    m_ack->setObjectName(QStringLiteral("ntfsAck"));
     layout->addWidget(m_ack);
 
     auto *footer = new QHBoxLayout();
@@ -549,6 +693,7 @@ void ReviewDialog::buildUi()
     root->addLayout(footer);
 
     connect(m_ack, &QCheckBox::toggled, this, [this](bool) { updateEnabled(m_summary); });
+    connect(m_keepBackup, &QCheckBox::toggled, this, [this](bool) { updateReview(); });
     for (QCheckBox *check : m_rowChecks) {
         connect(check, &QCheckBox::toggled, this, [this](bool) { updateReview(); });
     }
@@ -578,19 +723,37 @@ void ReviewDialog::buildUi()
             accept();
     });
     connect(preflight, &QPushButton::clicked, this, [this]() {
-        const QVector<slm::MovePlan> plans = selectedPlans();
+        QVector<slm::MovePlan> plans = selectedPlans();
         QStringList what;
         what << QStringLiteral("%1 game(s), %2 total")
                     .arg(plans.size())
                     .arg(slm::formatBytes(m_summary.totalBytes));
         what << QStringLiteral("Destination: %1 (%2 free)")
-                    .arg(m_destinationName, slm::formatBytes(m_destinationFree));
-        const slm::MountTable mounts = slm::MountTable::load();
+                    .arg(m_destinationName, slm::formatBytes(m_summary.destFreeBytes));
+        QString mountError;
+        const slm::MountTable mounts = slm::MountTable::load(&mountError);
         QStringList changed;
-        for (const slm::MovePlan &plan : plans) {
-            QString checkError;
-            if (!slm::MovePlanner::revalidate(plan, mounts, &checkError))
-                changed << QStringLiteral("%1: %2").arg(plan.game.name, checkError);
+        if (!mounts.isValid()) {
+            changed << (mountError.isEmpty()
+                            ? QStringLiteral("Cannot read live mount information")
+                            : mountError);
+        } else {
+            for (slm::MovePlan &plan : plans) {
+                QString checkError;
+                if (!slm::MovePlanner::revalidate(plan, mounts, &checkError))
+                    changed << QStringLiteral("%1: %2").arg(plan.game.name, checkError);
+                for (auto it = plan.bytesPerMount.constBegin();
+                     it != plan.bytesPerMount.constEnd(); ++it) {
+                    const slm::MountInfo liveMount = mounts.forPath(it.key());
+                    if (!liveMount.mountPoint.isEmpty())
+                        plan.freePerMount.insert(it.key(), liveMount.freeBytes);
+                }
+            }
+            const QVector<slm::Issue> liveSpaceBlockers =
+                slm::MovePlanner::recomputeBatchSpaceIssues(plans);
+            for (const slm::Issue &issue : liveSpaceBlockers) {
+                changed << QStringLiteral("%1 (%2)").arg(issue.message, issue.detail);
+            }
         }
         if (changed.isEmpty()) {
             what << QStringLiteral("Fresh re-check passed: paths, manifests, Steam state and free "

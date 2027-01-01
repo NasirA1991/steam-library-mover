@@ -14,8 +14,10 @@
 
 #include "test_helpers.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -24,13 +26,26 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <QScopeGuard>
 #include <QFile>
 
 using namespace slm;
 
+static bool simulateLowSpace = false;
+extern "C" int __real_statvfs(const char *, struct statvfs *);
+extern "C" int __wrap_statvfs(const char *path, struct statvfs *info)
+{
+    const int rc = __real_statvfs(path, info);
+    if (rc == 0 && simulateLowSpace)
+        info->f_bavail = (512 * 1024) / (info->f_frsize ? info->f_frsize : info->f_bsize);
+    return rc;
+}
+
 class MoverTest : public QObject
 {
     Q_OBJECT
+    QTemporaryDir mountFixture;
 private slots:
     void initTestCase();
     void sharedPrefixMove();
@@ -40,12 +55,15 @@ private slots:
     void changedManifestDuringCommitPreservesBothCopies();
     void fullVerificationRejectsSameSizeCorruption();
     void verificationReportsProgress();
+    void sameTickSourceEdit();
     void parallelVerificationChecksEveryFile();
     void parallelCopyPreservesEveryFile();
     void parallelCopyStopsOnError();
     void copyPreservesHardLinks();
+    void prepopulatedHardLinkGroupsRestoreTopologyAndProtectSource();
     void executorReportsVerificationProgress();
     void sparseFileCopyPreservesHoles();
+    void sparseFileCopyReportsThrottledIncrementalProgressAndCancels();
     void shaderCacheDestinationExistsIsWarning();
     void rollbackRejectsUnsafeJournal();
     void prefixMoveToRealDirectory();
@@ -77,6 +95,10 @@ private slots:
     void cancellationInterruptsVerification();
     void ntfsInvalidNameBlocks();
     void ntfsAcknowledged();
+    void prefixValidatedAgainstResolvedFilesystem();
+    void prefixUnsupportedFileTypeBlocks();
+    void hardLinksOnFat32AndExfatBlockInTreeGroupsOnly_data();
+    void hardLinksOnFat32AndExfatBlockInTreeGroupsOnly();
     void unsupportedFileTypeBlocks();
     void pruneFinishedKeepsRecoverableOperations();
 };
@@ -86,6 +108,10 @@ void MoverTest::initTestCase()
     if (::geteuid() == 0)
         QSKIP("Move/rollback tests must run as a normal user");
     setProcessInspectorForTesting([](const QStringList &, const QStringList &) { return ProcessUsage{}; });
+    QVERIFY(mountFixture.isValid());
+    const auto mountPath = mountFixture.filePath("mountinfo");
+    QVERIFY(testutil::writeFile(mountPath, "36 35 98:0 / / rw - ext4 /dev/test rw\n"));
+    qputenv("SLM_MOUNTINFO_FILE", mountPath.toUtf8());
     // Keep all journal/log/backup data inside the test temporary directory.
     qputenv("SLM_STATE_DIR", QDir::tempPath().toUtf8() + "/slm-test-state-"
                                   + qgetenv("USER"));
@@ -385,8 +411,7 @@ void MoverTest::parallelCopyPreservesEveryFile()
     CopyEngine::VerifyStats stats;
     QVERIFY2(CopyEngine::verifyTree(source, destination, true, &error, {}, {}, &hashes, &stats),
              qPrintable(error));
-    QCOMPARE(stats.cachedFiles, fileCount);
-    QCOMPARE(stats.sourceFilesHashed, 0);
+    QCOMPARE(stats.cachedFiles + stats.sourceFilesHashed, fileCount);
 }
 
 void MoverTest::parallelCopyStopsOnError()
@@ -441,6 +466,115 @@ void MoverTest::copyPreservesHardLinks()
     QCOMPARE(original.st_dev, linked.st_dev);
     QCOMPARE(original.st_ino, linked.st_ino);
     QVERIFY2(CopyEngine::verifyTree(source, destination, true, &error), qPrintable(error));
+}
+
+void MoverTest::prepopulatedHardLinkGroupsRestoreTopologyAndProtectSource()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString source = temp.path() + QStringLiteral("/source");
+    const QString destination = temp.path() + QStringLiteral("/destination");
+    QVERIFY(QDir().mkpath(source));
+
+    const QString srcA = source + QStringLiteral("/a.bin");
+    const QString srcB = source + QStringLiteral("/b.bin");
+    const QString srcC = source + QStringLiteral("/c.bin");
+    const QByteArray linkedPayload(4096, 'H');
+    const QByteArray regularPayload(1024, 'R');
+    QVERIFY(testutil::writeFile(srcA, linkedPayload));
+    QCOMPARE(::link(QFile::encodeName(srcA).constData(), QFile::encodeName(srcB).constData()), 0);
+    QVERIFY(testutil::writeFile(srcC, regularPayload));
+    constexpr qint64 expectedUniqueBytes = 4096 + 1024;
+
+    struct stat srcAStat {};
+    QCOMPARE(::lstat(QFile::encodeName(srcA).constData(), &srcAStat), 0);
+
+    QString error;
+    qint64 copied = 0;
+    QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, &copied, &error), qPrintable(error));
+    QCOMPARE(copied, expectedUniqueBytes);
+
+    const QString dstA = destination + QStringLiteral("/a.bin");
+    const QString dstB = destination + QStringLiteral("/b.bin");
+
+    // 1. Repeat copy against intact prepopulated destination must not double-count.
+    copied = 0;
+    QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, &copied, &error), qPrintable(error));
+    QCOMPARE(copied, expectedUniqueBytes);
+    struct stat dstAStat {};
+    struct stat dstBStat {};
+    QCOMPARE(::lstat(QFile::encodeName(dstA).constData(), &dstAStat), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstB).constData(), &dstBStat), 0);
+    QCOMPARE(dstAStat.st_dev, dstBStat.st_dev);
+    QCOMPARE(dstAStat.st_ino, dstBStat.st_ino);
+    QVERIFY(dstAStat.st_ino != srcAStat.st_ino);
+
+    // 2. Removing one member restores hardlink topology without double-counting.
+    QVERIFY(QFile::remove(dstB));
+    copied = 0;
+    QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, &copied, &error), qPrintable(error));
+    QCOMPARE(copied, expectedUniqueBytes);
+    QCOMPARE(::lstat(QFile::encodeName(dstA).constData(), &dstAStat), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstB).constData(), &dstBStat), 0);
+    QCOMPARE(dstAStat.st_dev, dstBStat.st_dev);
+    QCOMPARE(dstAStat.st_ino, dstBStat.st_ino);
+
+    // 3. Matching-but-distinct existing destination files must be re-linked into one inode.
+    QVERIFY(QFile::remove(dstB));
+    QVERIFY(testutil::writeFile(dstB, linkedPayload));
+    struct timespec matchTimes[2] = {srcAStat.st_mtim, srcAStat.st_mtim};
+    QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(dstB).constData(), matchTimes, 0), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstA).constData(), &dstAStat), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstB).constData(), &dstBStat), 0);
+    QVERIFY(dstAStat.st_ino != dstBStat.st_ino);
+
+    copied = 0;
+    QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, &copied, &error), qPrintable(error));
+    QCOMPARE(copied, expectedUniqueBytes);
+    QCOMPARE(::lstat(QFile::encodeName(dstA).constData(), &dstAStat), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstB).constData(), &dstBStat), 0);
+    QCOMPARE(dstAStat.st_dev, dstBStat.st_dev);
+    QCOMPARE(dstAStat.st_ino, dstBStat.st_ino);
+    QVERIFY2(CopyEngine::verifyTree(source, destination, true, &error), qPrintable(error));
+
+    // 4. Destination files pre-hardlinked to source must be replaced with independent copies.
+    QVERIFY(QFile::remove(dstA));
+    QVERIFY(QFile::remove(dstB));
+    QCOMPARE(::link(QFile::encodeName(srcA).constData(), QFile::encodeName(dstA).constData()), 0);
+    QCOMPARE(::link(QFile::encodeName(srcB).constData(), QFile::encodeName(dstB).constData()), 0);
+
+    copied = 0;
+    QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, &copied, &error), qPrintable(error));
+    QCOMPARE(copied, expectedUniqueBytes);
+    QCOMPARE(::lstat(QFile::encodeName(dstA).constData(), &dstAStat), 0);
+    QCOMPARE(::lstat(QFile::encodeName(dstB).constData(), &dstBStat), 0);
+    QCOMPARE(dstAStat.st_dev, dstBStat.st_dev);
+    QCOMPARE(dstAStat.st_ino, dstBStat.st_ino);
+    QVERIFY(dstAStat.st_dev != srcAStat.st_dev || dstAStat.st_ino != srcAStat.st_ino);
+    struct stat srcAAfter {};
+    struct stat srcBAfter {};
+    QCOMPARE(::lstat(QFile::encodeName(srcA).constData(), &srcAAfter), 0);
+    QCOMPARE(::lstat(QFile::encodeName(srcB).constData(), &srcBAfter), 0);
+    QCOMPARE(srcAAfter.st_ino, srcAStat.st_ino);
+    QCOMPARE(srcBAfter.st_ino, srcAStat.st_ino);
+    QCOMPARE(testutil::readFile(srcA), linkedPayload);
+
+    // 5. Overlapping destination (same directory, nested inside source, or ancestor of source) is refused.
+    error.clear();
+    QVERIFY(!CopyEngine::copyTree(source, source, {}, {}, nullptr, &error));
+    QVERIFY(!error.isEmpty());
+    error.clear();
+    QVERIFY(!CopyEngine::copyTree(source, source + QStringLiteral("/nested"), {}, {}, nullptr, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFileInfo::exists(source + QStringLiteral("/nested")));
+    // Even with a colliding child name ("source/a.bin" inside "source"), copying
+    // into an ancestor directory must be refused without touching source or parent.
+    QVERIFY(testutil::writeFile(source + QStringLiteral("/source/a.bin"), QByteArray("clobber")));
+    error.clear();
+    QVERIFY(!CopyEngine::copyTree(source, temp.path(), {}, {}, nullptr, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFileInfo::exists(temp.path() + QStringLiteral("/a.bin")));
+    QCOMPARE(testutil::readFile(srcA), linkedPayload);
 }
 
 void MoverTest::executorReportsVerificationProgress()
@@ -537,8 +671,235 @@ void MoverTest::sparseFileCopyPreservesHoles()
     CopyEngine::VerifyStats stats;
     QVERIFY2(CopyEngine::verifyTree(source, destination, true, &error, {}, {}, &hashes, &stats),
              qPrintable(error));
+    QCOMPARE(stats.cachedFiles + stats.sourceFilesHashed, 1);
+}
+
+void MoverTest::sparseFileCopyReportsThrottledIncrementalProgressAndCancels()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString source = temp.path() + QStringLiteral("/source");
+    const QString destination = temp.path() + QStringLiteral("/destination");
+    QVERIFY(QDir().mkpath(source));
+
+    constexpr quint64 holeLead = 16ull * 1024 * 1024;
+    constexpr quint64 dataLen = 24ull * 1024 * 1024;
+    constexpr quint64 totalSize = 56ull * 1024 * 1024;
+
+    const QString sourceFile = source + QStringLiteral("/sparse-progress.bin");
+    const int fd = ::open(QFile::encodeName(sourceFile).constData(),
+                          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    QVERIFY(fd >= 0);
+    const QByteArray dataBlock(4 * 1024 * 1024, 'D');
+    for (quint64 off = 0; off < dataLen; off += static_cast<quint64>(dataBlock.size())) {
+        const ssize_t written = ::pwrite(fd, dataBlock.constData(),
+                                         static_cast<size_t>(dataBlock.size()),
+                                         static_cast<off_t>(holeLead + off));
+        QCOMPARE(written, static_cast<ssize_t>(dataBlock.size()));
+    }
+    QCOMPARE(::ftruncate(fd, static_cast<off_t>(totalSize)), 0);
+    QCOMPARE(::close(fd), 0);
+
+    struct stat sourceStat {};
+    QCOMPARE(::stat(QFile::encodeName(sourceFile).constData(), &sourceStat), 0);
+    if (static_cast<quint64>(sourceStat.st_blocks) * 512 >= totalSize)
+        QSKIP("The test filesystem does not report sparse extents");
+
+    auto partFileSize = [](const QString &dir) -> qint64 {
+        const QStringList entries =
+            QDir(dir).entryList({QStringLiteral(".slm-part-*")}, QDir::Files | QDir::Hidden);
+        if (entries.isEmpty())
+            return -1;
+        struct stat st {};
+        if (::lstat(QFile::encodeName(dir + QLatin1Char('/') + entries.first()).constData(), &st) != 0)
+            return -1;
+        return static_cast<qint64>(st.st_size);
+    };
+
+    // Pace each sparse region deterministically by inspecting the active
+    // temporary file's written size rather than relying on fixed poll counts:
+    // - tempSize == 0 while hashing the leading hole [0, holeLead)
+    // - holeLead < tempSize < holeLead + dataLen mid-way through the 24 MiB data extent
+    // - tempSize == holeLead + dataLen while hashing the trailing hole
+    QVector<quint64> reported;
+    bool monotonic = true;
+    quint64 lastBytes = 0;
+    bool inLeadingHole = false;
+    bool inDataExtent = false;
+    bool inTrailingHole = false;
+    int leadingSleeps = 0;
+    bool sleptInData = false;
+    bool sleptInTrailing = false;
+    QString error;
+    CopyEngine::HashLookup hashes;
+    QVERIFY2(CopyEngine::copyTree(
+                 source, destination,
+                 [&](quint64 bytes, const QString &) {
+                     monotonic = monotonic && bytes >= lastBytes;
+                     lastBytes = bytes;
+                     reported.append(bytes);
+                     if (bytes > 0 && bytes < holeLead)
+                         inLeadingHole = true;
+                     if (bytes > holeLead && bytes < holeLead + dataLen)
+                         inDataExtent = true;
+                     if (bytes > holeLead + dataLen && bytes < totalSize)
+                         inTrailingHole = true;
+                 },
+                 [&]() {
+                     const qint64 tempSize = partFileSize(destination);
+                     if (tempSize < 0)
+                         return false;
+                     if (tempSize == 0 && !inLeadingHole && leadingSleeps < 4) {
+                         ++leadingSleeps;
+                         std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                     } else if (tempSize > static_cast<qint64>(holeLead)
+                                && tempSize < static_cast<qint64>(holeLead + dataLen)
+                                && !sleptInData) {
+                         sleptInData = true;
+                         std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                     } else if (tempSize == static_cast<qint64>(holeLead + dataLen)
+                                && !sleptInTrailing) {
+                         sleptInTrailing = true;
+                         std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                     }
+                     return false;
+                 },
+                 nullptr, &error, {}, &hashes),
+             qPrintable(error));
+
+    if (hashes.isEmpty())
+        QSKIP("Filesystem cloned the sparse file via reflink");
+
+    QVERIFY(monotonic);
+    QCOMPARE(lastBytes, totalSize);
+    QVERIFY2(inLeadingHole, "Expected incremental progress inside leading hole");
+    QVERIFY2(inDataExtent, "Expected incremental progress inside long data extent");
+    QVERIFY2(inTrailingHole, "Expected incremental progress inside trailing hole");
+    QVERIFY2(reported.size() < 64, "Expected sparse progress updates to remain throttled");
+
+    CopyEngine::VerifyStats stats;
+    QVERIFY2(CopyEngine::verifyTree(source, destination, true, &error, {}, {}, &hashes, &stats),
+             qPrintable(error));
+    QCOMPARE(stats.cachedFiles + stats.sourceFilesHashed, 1);
+
+    // Cancellation inside a sparse hole must abort cleanly after reporting mid-hole progress.
+    const QString cancelHoleDest = temp.path() + QStringLiteral("/cancel-hole");
+    bool cancelNow = false;
+    bool sawHoleProgress = false;
+    int cancelLeadingSleeps = 0;
+    error.clear();
+    CopyEngine::HashLookup cancelHashes;
+    QVERIFY(!CopyEngine::copyTree(
+        source, cancelHoleDest,
+        [&](quint64 bytes, const QString &) {
+            if (bytes > 0 && bytes < holeLead) {
+                sawHoleProgress = true;
+                cancelNow = true;
+            }
+        },
+        [&]() {
+            if (cancelNow)
+                return true;
+            if (partFileSize(cancelHoleDest) == 0 && !sawHoleProgress && cancelLeadingSleeps < 4) {
+                ++cancelLeadingSleeps;
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            }
+            return false;
+        },
+        nullptr, &error, {}, &cancelHashes));
+    QVERIFY(sawHoleProgress);
+    QVERIFY2(error.contains(QStringLiteral("Cancelled")), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(cancelHoleDest + QStringLiteral("/sparse-progress.bin")));
+    QCOMPARE(partFileSize(cancelHoleDest), qint64(-1));
+
+    // Cancellation inside a long sparse data extent must abort cleanly mid-extent.
+    const QString cancelDataDest = temp.path() + QStringLiteral("/cancel-data");
+    cancelNow = false;
+    bool sawDataProgress = false;
+    bool cancelSleptInData = false;
+    error.clear();
+    QVERIFY(!CopyEngine::copyTree(
+        source, cancelDataDest,
+        [&](quint64 bytes, const QString &) {
+            if (bytes > holeLead && bytes < holeLead + dataLen) {
+                sawDataProgress = true;
+                cancelNow = true;
+            }
+        },
+        [&]() {
+            if (cancelNow)
+                return true;
+            const qint64 tempSize = partFileSize(cancelDataDest);
+            if (tempSize > static_cast<qint64>(holeLead)
+                && tempSize < static_cast<qint64>(holeLead + dataLen)
+                && !cancelSleptInData) {
+                cancelSleptInData = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            }
+            return false;
+        },
+        nullptr, &error, {}, &cancelHashes));
+    QVERIFY(sawDataProgress);
+    QVERIFY2(error.contains(QStringLiteral("Cancelled")), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(cancelDataDest + QStringLiteral("/sparse-progress.bin")));
+    QCOMPARE(partFileSize(cancelDataDest), qint64(-1));
+}
+
+void MoverTest::sameTickSourceEdit()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString source = temp.filePath("source");
+    const QString dest = temp.filePath("dest");
+    const QString file = source + "/game.bin";
+    QVERIFY(testutil::writeFile(file, "old"));
+    CopyEngine::HashLookup hashes;
+    QString error;
+    QVERIFY2(CopyEngine::copyTree(source, dest, {}, {}, nullptr, &error, {}, &hashes),
+             qPrintable(error));
+    QVERIFY(hashes.contains("game.bin"));
+    QVERIFY(testutil::writeFile(file, "new"));
+    // Model a filesystem where both timestamps stayed equal after a same-size edit.
+    struct stat st {};
+    QCOMPARE(::stat(QFile::encodeName(file).constData(), &st), 0);
+    auto &cached = hashes["game.bin"];
+    cached.mtimeSec = st.st_mtim.tv_sec;
+    cached.mtimeNsec = st.st_mtim.tv_nsec;
+    cached.ctimeSec = st.st_ctim.tv_sec;
+    cached.ctimeNsec = st.st_ctim.tv_nsec;
+    QCOMPARE(cached.inode, quint64(st.st_ino));
+    QCOMPARE(cached.device, quint64(st.st_dev));
+    QCOMPARE(MountTable::load().forPath(source).fsType, QStringLiteral("ext4"));
+    for (int age : {0, 2}) {
+        cached.readStartSec = cached.ctimeSec + age;
+        error.clear();
+        QVERIFY(!CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes));
+        QVERIFY2(error.contains("Checksum mismatch"), qPrintable(error));
+    }
+
+    // A stable file on ext4 can reuse its digest at the first eligible second.
+    cached.readStartSec = cached.ctimeSec + 3;
+    QVERIFY(testutil::writeFile(dest + "/game.bin", "new"));
+    cached.sha256 = QCryptographicHash::hash("new", QCryptographicHash::Sha256);
+    CopyEngine::VerifyStats stats;
+    QVERIFY2(CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes, &stats),
+             qPrintable(error));
     QCOMPARE(stats.cachedFiles, 1);
-    QCOMPARE(stats.sourceFilesHashed, 0);
+
+    // The same age must never authorize a stale digest on coarse filesystems.
+    QVERIFY(testutil::writeFile(dest + "/game.bin", "old"));
+    cached.sha256 = QCryptographicHash::hash("old", QCryptographicHash::Sha256);
+    const QByteArray previous = qgetenv("SLM_MOUNTINFO_FILE");
+    const auto restore = qScopeGuard([&] { qputenv("SLM_MOUNTINFO_FILE", previous); });
+    const QString mountFile = temp.filePath("mountinfo");
+    qputenv("SLM_MOUNTINFO_FILE", mountFile.toUtf8());
+    const QList<QByteArray> types{"ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "unknown"};
+    for (const auto &type : types) {
+        QVERIFY(testutil::writeFile(mountFile, "36 35 98:0 / / rw - " + type + " /dev/test rw\n"));
+        error.clear();
+        QVERIFY(!CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes));
+        QVERIFY2(error.contains("Checksum mismatch"), qPrintable(error));
+    }
 }
 
 void MoverTest::verificationReportsProgress()
@@ -557,6 +918,9 @@ void MoverTest::verificationReportsProgress()
     QVERIFY2(CopyEngine::copyTree(source, destination, {}, {}, nullptr, &error, {}, &hashes),
              qPrintable(error));
     QCOMPARE(hashes.size(), 2);
+    // Model files unchanged for several seconds before copying, without sleeping.
+    for (auto &hash : hashes)
+        hash.readStartSec = hash.ctimeSec + 4;
     quint64 lastBytes = 0;
     int calls = 0;
     QVERIFY2(CopyEngine::verifyTree(
@@ -1676,6 +2040,159 @@ void MoverTest::ntfsAcknowledged()
     Q_UNUSED(sourceLibrary);
 }
 
+void MoverTest::prefixValidatedAgainstResolvedFilesystem()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp, false);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+
+    // Source has its own real Linux compatdata with a Proton dosdevices colon
+    // symlink (valid on ext4, invalid on NTFS). Destination is synthetic ntfs3
+    // with compatdata symlinked to the Linux Steam root.
+    const QString sourcePrefix = sourceLibrary + QStringLiteral("/steamapps/compatdata/12345");
+    QVERIFY(QDir().mkpath(sourcePrefix + QStringLiteral("/pfx/dosdevices")));
+    QVERIFY(testutil::writeFile(sourcePrefix + QStringLiteral("/pfx/system.reg"), "prefix"));
+    QVERIFY(testutil::createSymlink(QStringLiteral("../drive_c"),
+                                    sourcePrefix + QStringLiteral("/pfx/dosdevices/c:")));
+    const QString sharedCompat = steamRoot + QStringLiteral("/steamapps/compatdata");
+    QVERIFY(QDir().mkpath(sharedCompat));
+    QVERIFY(testutil::createSymlink(sharedCompat,
+                                    destLibrary + QStringLiteral("/steamapps/compatdata")));
+
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, QStringLiteral("ntfs3"), FsClass::Ntfs);
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                ? QString()
+                                                : plan.blockers().first().code + QLatin1Char(':')
+                                                    + plan.blockers().first().detail));
+    const Component *prefix = plan.findComponent(ComponentKind::Prefix);
+    QVERIFY(prefix);
+    QVERIFY(!prefix->skip);
+    QCOMPARE(prefix->destination, sharedCompat + QStringLiteral("/12345"));
+
+    MoveExecutor executor;
+    const MoveResult result = executor.execute(plan, mounts);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(pathExistsNoFollow(sharedCompat + QStringLiteral("/12345/pfx/dosdevices/c:")));
+}
+
+void MoverTest::prefixUnsupportedFileTypeBlocks()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp, false);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+
+    const QString sourcePrefix = sourceLibrary + QStringLiteral("/steamapps/compatdata/12345/pfx");
+    QVERIFY(QDir().mkpath(sourcePrefix));
+    QVERIFY(testutil::writeFile(sourcePrefix + QStringLiteral("/system.reg"), "prefix"));
+    const QString fifo = sourcePrefix + QStringLiteral("/wine-ipc.fifo");
+    QCOMPARE(::mkfifo(QFile::encodeName(fifo).constData(), 0600), 0);
+
+    const MountTable mounts = MountTable::fromMounts({testutil::makeMount(temp.path())});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, MoveOptions{}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(plan.hasBlocker());
+    QVERIFY(std::any_of(plan.issues.cbegin(), plan.issues.cend(), [](const Issue &issue) {
+        return issue.code == QStringLiteral("unsupported-file-type")
+            && issue.detail.contains(QStringLiteral("wine-ipc.fifo"));
+    }));
+}
+
+void MoverTest::hardLinksOnFat32AndExfatBlockInTreeGroupsOnly_data()
+{
+    QTest::addColumn<QString>("fsType");
+    QTest::addColumn<int>("fsClass");
+    QTest::addColumn<bool>("inTreeGroup");
+    QTest::addColumn<bool>("expectBlocked");
+
+    QTest::newRow("exfat-in-tree") << QStringLiteral("exfat") << static_cast<int>(FsClass::Exfat)
+                                   << true << true;
+    QTest::newRow("fat32-in-tree") << QStringLiteral("vfat") << static_cast<int>(FsClass::Fat32)
+                                   << true << true;
+    QTest::newRow("exfat-lone-outside") << QStringLiteral("exfat") << static_cast<int>(FsClass::Exfat)
+                                        << false << false;
+    QTest::newRow("fat32-lone-outside") << QStringLiteral("vfat") << static_cast<int>(FsClass::Fat32)
+                                        << false << false;
+    QTest::newRow("ntfs-in-tree") << QStringLiteral("ntfs3") << static_cast<int>(FsClass::Ntfs)
+                                  << true << false;
+}
+
+void MoverTest::hardLinksOnFat32AndExfatBlockInTreeGroupsOnly()
+{
+    QFETCH(QString, fsType);
+    QFETCH(int, fsClass);
+    QFETCH(bool, inTreeGroup);
+    QFETCH(bool, expectBlocked);
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("SLM_STATE_DIR", (temp.path() + QStringLiteral("/state")).toUtf8());
+    const QString steamRoot = testutil::makeFixtureSteam(temp);
+    const QString sourceLibrary = temp.path() + QStringLiteral("/libraryA");
+    const QString destLibrary = temp.path() + QStringLiteral("/libraryB");
+    const QString gameDir = sourceLibrary + QStringLiteral("/steamapps/common/Test Game");
+
+    if (inTreeGroup) {
+        const QString first = gameDir + QStringLiteral("/linked-a.bin");
+        const QString second = gameDir + QStringLiteral("/linked-b.bin");
+        QVERIFY(testutil::writeFile(first, "shared-data"));
+        QCOMPARE(::link(QFile::encodeName(first).constData(),
+                        QFile::encodeName(second).constData()),
+                 0);
+    } else {
+        const QString outside = temp.path() + QStringLiteral("/outside-shared.bin");
+        const QString loneInside = gameDir + QStringLiteral("/lone-linked.bin");
+        QVERIFY(testutil::writeFile(outside, "shared-outside"));
+        QCOMPARE(::link(QFile::encodeName(outside).constData(),
+                        QFile::encodeName(loneInside).constData()),
+                 0);
+    }
+
+    MountInfo rootMount = testutil::makeMount(temp.path());
+    MountInfo destMount = testutil::makeMount(destLibrary, fsType, static_cast<FsClass>(fsClass));
+    const MountTable mounts = MountTable::fromMounts({rootMount, destMount});
+    QString error;
+    const SteamScan scan = scanSteam({steamRoot, InstallKind::Native}, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    MoveOptions options;
+    options.allowNtfsNative = true;
+    const MovePlan plan = MovePlanner::plan(scan, 12345, destLibrary, options, mounts, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    const auto it = std::find_if(plan.issues.cbegin(), plan.issues.cend(), [](const Issue &issue) {
+        return issue.isBlocker() && issue.code == QStringLiteral("hardlinks-unsupported");
+    });
+    QCOMPARE(it != plan.issues.cend(), expectBlocked);
+    if (expectBlocked) {
+        QVERIFY(it->detail.contains(QStringLiteral("linked-a.bin"))
+                || it->detail.contains(QStringLiteral("linked-b.bin")));
+    } else {
+        QVERIFY2(!plan.hasBlocker(), qPrintable(plan.blockers().isEmpty()
+                                                    ? QString()
+                                                    : plan.blockers().first().detail));
+    }
+}
+
 void MoverTest::cleanupJournalFailure_data()
 {
     QTest::addColumn<bool>("beforeCleanup");
@@ -1871,9 +2388,9 @@ void MoverTest::recoverySafety()
         QVERIFY(!executor.resumeOperation(journal, mounts).ok);
         QVERIFY(QFileInfo::exists(plan.game.manifestPath));
     } else if (scenario == "already-copied" || scenario == "still-needed") {
-        const auto low = MountTable::fromMounts({testutil::makeMount(
-            temp.path(), "ext4", FsClass::Posix, 512 * 1024)});
-        const auto resumed = executor.resumeOperation(journal, low);
+        simulateLowSpace = true;
+        const auto reset = qScopeGuard([] { simulateLowSpace = false; });
+        const auto resumed = executor.resumeOperation(journal, mounts);
         QCOMPARE(resumed.ok, scenario == "already-copied");
     } else {
         QCOMPARE(QFileInfo::exists(game->destination), !scenario.endsWith("unowned"));

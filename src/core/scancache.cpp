@@ -18,7 +18,9 @@ namespace slm::ScanCache {
 
 namespace {
 
-constexpr int kVersion = 1;
+// v2 rejects pre-SLM-026 caches that could store enclosing-mount capacity for
+// missing libraries; unavailable libraries are persisted with an empty mount.
+constexpr int kVersion = 2;
 
 QJsonObject issueToJson(const Issue &issue)
 {
@@ -150,14 +152,15 @@ QJsonObject libraryToJson(const Library &library)
     object.insert(QStringLiteral("label"), library.label);
     object.insert(QStringLiteral("vdfKey"), library.vdfKey);
     object.insert(QStringLiteral("rootPath"), library.rootPath);
-    object.insert(QStringLiteral("mount"), mountToJson(library.mount));
+    const bool available = !library.mount.mountPoint.isEmpty();
+    object.insert(QStringLiteral("mount"), mountToJson(available ? library.mount : MountInfo{}));
     object.insert(QStringLiteral("compatdata"), compatToJson(library.compatdata));
     QJsonObject apps;
     for (auto it = library.apps.constBegin(); it != library.apps.constEnd(); ++it)
         apps.insert(QString::number(it.key()), QString::number(it.value()));
     object.insert(QStringLiteral("apps"), apps);
     object.insert(QStringLiteral("registered"), library.registered);
-    object.insert(QStringLiteral("writeAccess"), library.writeAccess);
+    object.insert(QStringLiteral("writeAccess"), available && library.writeAccess);
     return object;
 }
 
@@ -175,7 +178,12 @@ Library libraryFromJson(const QJsonObject &object)
     for (auto it = apps.constBegin(); it != apps.constEnd(); ++it)
         library.apps.insert(it.key().toUInt(), it.value().toString().toULongLong());
     library.registered = object.value(QStringLiteral("registered")).toBool();
-    library.writeAccess = object.value(QStringLiteral("writeAccess")).toBool();
+    if (library.mount.mountPoint.isEmpty()) {
+        library.mount = MountInfo{};
+        library.writeAccess = false;
+    } else {
+        library.writeAccess = object.value(QStringLiteral("writeAccess")).toBool();
+    }
     return library;
 }
 
@@ -274,6 +282,7 @@ bool load(const SteamRoot &root, SteamScan *scan, QString *error)
         loaded.issues.append(issueFromJson(value.toObject()));
     for (const QJsonValue &value : object.value(QStringLiteral("mounts")).toArray())
         loaded.mounts.append(mountFromJson(value.toObject()));
+
     if (loaded.libraries.isEmpty()) {
         if (error)
             *error = QStringLiteral("Cached scan has no libraries");

@@ -11,6 +11,7 @@ private slots:
     void fallbackDriveNames();
     void homeLibrary();
     void subtitleAndTooltip();
+    void unavailableLibraryFormatting();
 };
 
 static slm::Library makeLibrary(const QString &path, const QString &label = {})
@@ -57,10 +58,33 @@ void UiFormatTest::subtitleAndTooltip()
     const QString tooltip = ui::driveTooltip(library);
     QVERIFY(tooltip.contains(QStringLiteral("/mnt/games/kingston/SteamLibrary")));
     QVERIFY(tooltip.contains(QStringLiteral("Drive name: Kingston")));
-    QVERIFY(tooltip.contains(QStringLiteral("Usage: 50%")));
+    QVERIFY(tooltip.contains(
+        QStringLiteral("Usage: 50% (bar: green below 80%, amber 80–94%, red 95%+)")));
+    QVERIFY(!tooltip.contains(QStringLiteral("%%")));
+    const QString cachedTooltip = ui::driveTooltip(library, false);
+    QVERIFY(cachedTooltip.contains(QStringLiteral("Space: refreshing…")));
+    QVERIFY(!cachedTooltip.contains(QStringLiteral("100.0 GiB")));
+    QVERIFY(!cachedTooltip.contains(QStringLiteral("Usage:")));
     slm::MountInfo nvme;
     nvme.source = QStringLiteral("/dev/nvme0n1p2");
     QCOMPARE(ui::driveTypeLabel(nvme), QStringLiteral("NVMe SSD"));
+}
+
+void UiFormatTest::unavailableLibraryFormatting()
+{
+    slm::Library library;
+    library.path = QStringLiteral("/mnt/unmounted/SteamLibrary");
+    library.rawPath = library.path;
+    library.mount = slm::MountInfo{};
+
+    QVERIFY(!ui::isLibraryAvailable(library));
+    const QString subtitle = ui::driveSubtitle(library, 0);
+    QVERIFY(subtitle.contains(QStringLiteral("Unavailable")));
+    QVERIFY(!subtitle.contains(QStringLiteral("free")));
+    const QString tooltip = ui::driveTooltip(library);
+    QVERIFY(tooltip.contains(QStringLiteral("Unavailable")));
+    QVERIFY(!tooltip.contains(QStringLiteral("Space:")));
+    QVERIFY(!tooltip.contains(QStringLiteral("Filesystem:")));
 }
 
 QTEST_GUILESS_MAIN(UiFormatTest)

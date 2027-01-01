@@ -16,6 +16,14 @@ private slots:
 
 void ThemeTest::darkAndLightContrast()
 {
+    const QPalette initialPalette = QApplication::palette();
+    const QString initialStyle = QApplication::style()
+        ? QApplication::style()->objectName().toLower()
+        : QString();
+
+    ui::applyTheme(ui::Theme::System);
+    QCOMPARE(QApplication::palette(), initialPalette);
+
     ui::applyTheme(ui::Theme::Dark);
     const QPalette dark = QApplication::palette();
     QVERIFY(dark.color(QPalette::Window).lightness() < 80);
@@ -31,6 +39,9 @@ void ThemeTest::darkAndLightContrast()
     QCOMPARE(QApplication::style()->objectName().toLower(), QStringLiteral("fusion"));
 
     ui::applyTheme(ui::Theme::System);
+    QCOMPARE(QApplication::palette(), initialPalette);
+    if (!initialStyle.isEmpty())
+        QCOMPARE(QApplication::style()->objectName().toLower(), initialStyle);
 }
 
 void ThemeTest::names()

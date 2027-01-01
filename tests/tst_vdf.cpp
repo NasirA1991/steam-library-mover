@@ -16,6 +16,7 @@ private slots:
     void parseInvalid();
     void roundTrip();
     void editObject();
+    void caseInsensitiveKeysPreserveSpelling();
 };
 
 void VdfTest::parseBasic()
@@ -117,6 +118,50 @@ void VdfTest::editObject()
              QStringLiteral("d"));
     QCOMPARE(reparsed->object(QStringLiteral("a"))->childValue(QStringLiteral("e")),
              QStringLiteral("f"));
+}
+
+void VdfTest::caseInsensitiveKeysPreserveSpelling()
+{
+    const QByteArray data = R"//("LibraryFolders"
+{
+	"0"
+	{
+		"Path"		"/mnt/games/SteamLibrary"
+		"Apps"
+		{
+			"730"		"12345"
+		}
+	}
+	"ObsoleteKey"		"remove-me"
+}
+)//";
+    auto document = VdfDocument::parse(data);
+    QVERIFY(document);
+
+    VdfNode *rootObj = document->object(QStringLiteral("libraryfolders"));
+    QVERIFY(rootObj);
+    QCOMPARE(rootObj->key, QStringLiteral("LibraryFolders"));
+
+    VdfNode *entry = rootObj->object(QStringLiteral("0"));
+    QVERIFY(entry);
+    QCOMPARE(entry->childValue(QStringLiteral("path")), QStringLiteral("/mnt/games/SteamLibrary"));
+    QVERIFY(entry->object(QStringLiteral("apps")));
+    QCOMPARE(entry->object(QStringLiteral("APPS"))->childValue(QStringLiteral("730")),
+             QStringLiteral("12345"));
+
+    // Editing via different casing must preserve the original key spelling.
+    QVERIFY(entry->setChildValue(QStringLiteral("PATH"), QStringLiteral("/mnt/other/SteamLibrary")));
+    QCOMPARE(entry->child(QStringLiteral("path"))->key, QStringLiteral("Path"));
+    QCOMPARE(entry->childValue(QStringLiteral("path")), QStringLiteral("/mnt/other/SteamLibrary"));
+
+    QVERIFY(rootObj->removeChild(QStringLiteral("obsoletekey")));
+    QVERIFY(!rootObj->child(QStringLiteral("ObsoleteKey")));
+
+    const QByteArray serialized = document->serialize();
+    QVERIFY(serialized.contains("\"LibraryFolders\""));
+    QVERIFY(serialized.contains("\"Path\""));
+    QVERIFY(serialized.contains("\"Apps\""));
+    QVERIFY(!serialized.contains("\"ObsoleteKey\""));
 }
 
 QTEST_GUILESS_MAIN(VdfTest)
