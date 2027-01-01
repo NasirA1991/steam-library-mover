@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 — 2027-01-01
+
+### Safer moves and recovery
+
+- Full verification now waits for destination writes before checking file contents. It rereads recently changed source files and files on Windows drives. Sparse copies stop on I/O errors.
+- Recovery records which files belong to a move before publishing them. Rollback removes the destination manifest before deleting the game files.
+- The mover checks mount changes and required filesystem features before committing a transfer. NTFS Doctor checks the resolved prefix location and preserves existing links if replacement fails.
+- Review recalculates space as you select games, includes each game's safety margin and accounts for retained backups. Missing libraries no longer show free space from a parent drive.
+- During a move or recovery, SLM declines session close requests reported by Qt without opening a prompt or cancelling the transfer.
+- Prefix checks recognize Wine sessions using `WINEPREFIX`. Recovery lists show game IDs from both current and older journals.
+
 ## 0.3.1 — 2026-12-30
 
 ### Stability hotfix
