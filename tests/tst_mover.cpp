@@ -14,6 +14,7 @@
 
 #include "test_helpers.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <atomic>
 #include <chrono>
@@ -866,17 +867,34 @@ void MoverTest::sameTickSourceEdit()
     cached.mtimeNsec = st.st_mtim.tv_nsec;
     cached.ctimeSec = st.st_ctim.tv_sec;
     cached.ctimeNsec = st.st_ctim.tv_nsec;
-    cached.readStartSec = cached.ctimeSec;
-    QVERIFY(!CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes));
-    QVERIFY2(error.contains("Checksum mismatch"), qPrintable(error));
+    QCOMPARE(cached.inode, quint64(st.st_ino));
+    QCOMPARE(cached.device, quint64(st.st_dev));
+    QCOMPARE(MountTable::load().forPath(source).fsType, QStringLiteral("ext4"));
+    for (int age : {0, 2}) {
+        cached.readStartSec = cached.ctimeSec + age;
+        error.clear();
+        QVERIFY(!CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes));
+        QVERIFY2(error.contains("Checksum mismatch"), qPrintable(error));
+    }
 
-    // Even apparently old timestamps are unreliable on a coarse source mount.
-    cached.readStartSec += 10;
+    // A stable file on ext4 can reuse its digest at the first eligible second.
+    cached.readStartSec = cached.ctimeSec + 3;
+    QVERIFY(testutil::writeFile(dest + "/game.bin", "new"));
+    cached.sha256 = QCryptographicHash::hash("new", QCryptographicHash::Sha256);
+    CopyEngine::VerifyStats stats;
+    QVERIFY2(CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes, &stats),
+             qPrintable(error));
+    QCOMPARE(stats.cachedFiles, 1);
+
+    // The same age must never authorize a stale digest on coarse filesystems.
+    QVERIFY(testutil::writeFile(dest + "/game.bin", "old"));
+    cached.sha256 = QCryptographicHash::hash("old", QCryptographicHash::Sha256);
     const QByteArray previous = qgetenv("SLM_MOUNTINFO_FILE");
     const auto restore = qScopeGuard([&] { qputenv("SLM_MOUNTINFO_FILE", previous); });
     const QString mountFile = temp.filePath("mountinfo");
     qputenv("SLM_MOUNTINFO_FILE", mountFile.toUtf8());
-    for (const QByteArray &type : QList<QByteArray>{"ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "unknown"}) {
+    const QList<QByteArray> types{"ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "unknown"};
+    for (const auto &type : types) {
         QVERIFY(testutil::writeFile(mountFile, "36 35 98:0 / / rw - " + type + " /dev/test rw\n"));
         error.clear();
         QVERIFY(!CopyEngine::verifyTree(source, dest, true, &error, {}, {}, &hashes));
