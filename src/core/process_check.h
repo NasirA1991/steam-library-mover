@@ -22,6 +22,20 @@ struct ProcessUsage
     QStringList warnings;
 };
 
+struct ProcessSnapshot
+{
+    qint64 pid = 0;
+    QString comm;
+    QString executable;
+    QString cwd;
+    QStringList arguments;
+    QStringList environment;
+};
+
+ProcessUsage inspectProcessSnapshots(const QVector<ProcessSnapshot> &processes,
+                                     const QStringList &prefixes,
+                                     const QStringList &gameDirs);
+
 ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &gameDirs,
                               const std::function<bool()> &cancel = {});
 

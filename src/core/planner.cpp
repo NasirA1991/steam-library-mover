@@ -16,8 +16,8 @@
 #include <QPair>
 #include <QSet>
 #include <algorithm>
-
 #include <cmath>
+#include <limits>
 
 #include <sys/stat.h>
 
@@ -60,6 +60,23 @@ quint64 reserveFor(quint64 bytes)
 {
     const quint64 fraction = static_cast<quint64>(std::ceil(static_cast<double>(bytes) * kReserveFraction));
     return std::max(kReserveMinimum, fraction);
+}
+
+quint64 saturatingAdd(quint64 a, quint64 b)
+{
+    constexpr quint64 kMax = std::numeric_limits<quint64>::max();
+    return a > kMax - b ? kMax : a + b;
+}
+
+bool libraryDirectoryAvailable(const QString &libraryPath)
+{
+    if (libraryPath.isEmpty())
+        return false;
+    const QFileInfo rootInfo(libraryPath);
+    if (!rootInfo.exists() || !rootInfo.isDir())
+        return false;
+    const QFileInfo appsInfo(joinPath(libraryPath, QStringLiteral("steamapps")));
+    return appsInfo.exists() && appsInfo.isDir();
 }
 
 void addBytesForMount(MovePlan &plan, const MountTable &mounts, const QString &destination,
@@ -240,6 +257,86 @@ QStringList MovePlanner::processPrefixPaths(const SteamScan &scan, const Game &g
     return prefixes;
 }
 
+quint64 MovePlanner::reserveBytesFor(quint64 bytes)
+{
+    return reserveFor(bytes);
+}
+
+QVector<Issue> MovePlanner::recomputeBatchSpaceIssues(
+    QVector<MovePlan> &plans, QMap<QString, quint64> *bytesPerMount,
+    QMap<QString, quint64> *requiredPerMount, QMap<QString, quint64> *freePerMount)
+{
+    QMap<QString, quint64> totalBytes;
+    QMap<QString, quint64> totalRequired;
+    QMap<QString, quint64> minFree;
+    QMap<QString, int> plansOnMount;
+
+    for (MovePlan &plan : plans) {
+        if (!plan.bytesPerMount.isEmpty()) {
+            for (int i = plan.issues.size() - 1; i >= 0; --i) {
+                if (plan.issues.at(i).code == QStringLiteral("insufficient-space"))
+                    plan.issues.removeAt(i);
+            }
+        }
+        for (auto it = plan.bytesPerMount.constBegin(); it != plan.bytesPerMount.constEnd(); ++it) {
+            if (it.value() == 0)
+                continue;
+            const QString &mountPoint = it.key();
+            const quint64 planBytes = it.value();
+            const quint64 minPlanRequired = saturatingAdd(planBytes, reserveFor(planBytes));
+            const quint64 planRequired =
+                std::max(plan.requiredPerMount.value(mountPoint, 0), minPlanRequired);
+            totalBytes[mountPoint] = saturatingAdd(totalBytes.value(mountPoint, 0), planBytes);
+            totalRequired[mountPoint] =
+                saturatingAdd(totalRequired.value(mountPoint, 0), planRequired);
+            plansOnMount[mountPoint] = plansOnMount.value(mountPoint, 0) + 1;
+            const quint64 planFree = plan.freePerMount.value(mountPoint, 0);
+            auto freeIt = minFree.find(mountPoint);
+            if (freeIt == minFree.end())
+                minFree.insert(mountPoint, planFree);
+            else
+                freeIt.value() = std::min(freeIt.value(), planFree);
+        }
+    }
+
+    QVector<Issue> blockers;
+    for (auto it = totalBytes.constBegin(); it != totalBytes.constEnd(); ++it) {
+        const QString &mountPoint = it.key();
+        const quint64 bytes = it.value();
+        const quint64 needed = totalRequired.value(mountPoint, 0);
+        const quint64 reserve = needed > bytes ? needed - bytes : 0;
+        const quint64 free = minFree.value(mountPoint, 0);
+        if (needed > free) {
+            const int count = plansOnMount.value(mountPoint, 1);
+            Issue issue;
+            issue.severity = Severity::Blocker;
+            issue.code = QStringLiteral("insufficient-space");
+            issue.message = QStringLiteral("Not enough free space on %1").arg(mountPoint);
+            issue.detail = count > 1
+                ? QStringLiteral("Need %1 including %2 safety reserves across %3 selected games; "
+                                 "%4 free.")
+                      .arg(formatBytes(needed), formatBytes(reserve))
+                      .arg(count)
+                      .arg(formatBytes(free))
+                : QStringLiteral("Need %1 including reserve; %2 free.")
+                      .arg(formatBytes(needed), formatBytes(free));
+            blockers.append(issue);
+            for (MovePlan &plan : plans) {
+                if (plan.bytesPerMount.value(mountPoint, 0) > 0)
+                    plan.issues.append(issue);
+            }
+        }
+    }
+
+    if (bytesPerMount)
+        *bytesPerMount = totalBytes;
+    if (requiredPerMount)
+        *requiredPerMount = totalRequired;
+    if (freePerMount)
+        *freePerMount = minFree;
+    return blockers;
+}
+
 bool hasWindowsFilesystemWarning(const MovePlan &plan)
 {
     for (const Issue &issue : plan.issues) {
@@ -332,9 +429,32 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
                  QStringLiteral("A library is not listed in libraryfolders.vdf"),
                  QStringLiteral("Start Steam once so it registers the library, then rescan."));
     }
-    if (source->mount.mountPoint.isEmpty() || dest->mount.mountPoint.isEmpty()) {
+    const bool sourceAvailable = libraryDirectoryAvailable(source->path);
+    const bool destAvailable = libraryDirectoryAvailable(dest->path);
+    if (!sourceAvailable) {
+        addIssue(plan, Severity::Blocker, QStringLiteral("source-library-unavailable"),
+                 QStringLiteral("The source Steam library is not available"),
+                 QStringLiteral("%1 is missing or has no steamapps directory. Mount the drive, "
+                                "then rescan.")
+                     .arg(source->rawPath.isEmpty() ? source->path : source->rawPath));
+    }
+    if (!destAvailable) {
+        addIssue(plan, Severity::Blocker, QStringLiteral("destination-library-unavailable"),
+                 QStringLiteral("The destination Steam library is not available"),
+                 QStringLiteral("%1 is missing or has no steamapps directory. Mount the drive, "
+                                "then rescan.")
+                     .arg(dest->rawPath.isEmpty() ? dest->path : dest->rawPath));
+    }
+    if (sourceAvailable && destAvailable
+        && (source->mount.mountPoint.isEmpty() || dest->mount.mountPoint.isEmpty())) {
         addIssue(plan, Severity::Blocker, QStringLiteral("mount-unknown"),
                  QStringLiteral("Cannot determine the filesystem for a library"));
+    }
+    if (!sourceAvailable || !destAvailable
+        || source->mount.mountPoint.isEmpty() || dest->mount.mountPoint.isEmpty()) {
+        if (error)
+            error->clear();
+        return plan;
     }
     if (source->mount.readOnly) {
         addIssue(plan, Severity::Blocker, QStringLiteral("source-readonly"),
@@ -488,9 +608,15 @@ MovePlan MovePlanner::plan(const SteamScan &scan, quint32 appId, const QString &
     if (dest->mount.isWindowsCompatible()
         && dest->compatdata.state == CompatDataState::Missing) {
         addIssue(plan, Severity::Blocker, QStringLiteral("compatdata-needed"),
-                 QStringLiteral("This NTFS library has no safe compatdata symlink"),
-                 QStringLiteral("Run the NTFS Doctor to point %1 to a Linux filesystem before moving "
-                                "a Proton game here.").arg(dest->compatdataPath()));
+                 QStringLiteral("This Windows-compatible library has no safe compatdata symlink"),
+                 QStringLiteral("All moves to Windows-compatible libraries—including native Linux "
+                                "games and titles without an existing Proton prefix—require %1 to "
+                                "be a symlink to a Linux filesystem so Steam cannot create a "
+                                "prefix on %2 if Proton is enabled later. Run the NTFS Doctor "
+                                "before moving games here.")
+                     .arg(dest->compatdataPath(),
+                          dest->mount.fsType.isEmpty() ? QStringLiteral("a Windows filesystem")
+                                                       : dest->mount.fsType));
     }
     if (dest->compatdata.targetOnWindowsFs) {
         addIssue(plan, Severity::Blocker, QStringLiteral("compatdata-on-windows-fs"),
@@ -838,6 +964,12 @@ bool MovePlanner::revalidateMountState(const MovePlan &plan, const MountTable &m
                             .arg(label, mount.mountPoint));
         return true;
     };
+    if (!libraryDirectoryAvailable(plan.sourceLibraryPath))
+        return fail(QStringLiteral("Source library is no longer available: %1")
+                        .arg(plan.sourceLibraryPath));
+    if (!libraryDirectoryAvailable(plan.destLibraryPath))
+        return fail(QStringLiteral("Destination library is no longer available: %1")
+                        .arg(plan.destLibraryPath));
     if (!check(plan.sourceLibraryPath, 0, QStringLiteral("Source library"), false))
         return false;
     if (!check(plan.destLibraryPath, 0, QStringLiteral("Destination library")))

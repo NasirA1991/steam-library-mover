@@ -5,6 +5,7 @@
 
 #include <QDialog>
 #include <QHash>
+#include <QMap>
 #include <QStringList>
 #include <QVector>
 
@@ -30,9 +31,17 @@ private:
     {
         quint64 totalBytes = 0;
         quint64 payloadBytes = 0;
+        quint64 destWriteBytes = 0;
+        quint64 destRequiredBytes = 0;
+        quint64 destFreeBytes = 0;
+        quint64 destAfterBytes = 0;
+        bool sameMountOnly = false;
         int gameCount = 0;
         bool anyBlocker = false;
         bool ntfsWarning = false;
+        QMap<QString, quint64> bytesPerMount;
+        QMap<QString, quint64> requiredPerMount;
+        QMap<QString, quint64> freePerMount;
         QStringList sources;
         QStringList issueText;
         QVector<slm::Issue> blockers;

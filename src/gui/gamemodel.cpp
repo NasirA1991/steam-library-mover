@@ -60,9 +60,10 @@ GameTableModel::GameTableModel(QObject *parent)
 {
 }
 
-void GameTableModel::setScan(const slm::SteamScan &scan)
+void GameTableModel::setScan(const slm::SteamScan &scan, bool cached)
 {
     m_scan = scan;
+    m_scanIsCached = cached;
     m_hasScan = true;
     m_checked.clear();
     m_libraryFilter.clear();
@@ -405,7 +406,7 @@ QVariant GameTableModel::data(const QModelIndex &index, int role) const
         if (index.column() == DriveColumn) {
             const slm::Library *library = m_scan.findLibrary(game.libraryPath);
             if (library)
-                return ui::driveTooltip(*library);
+                return ui::driveTooltip(*library, !m_scanIsCached);
         }
         return tooltipFor(game);
     }

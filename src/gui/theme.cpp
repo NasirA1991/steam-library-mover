@@ -11,6 +11,8 @@
 #include <QSettings>
 #include <QString>
 
+#include <optional>
+
 namespace ui {
 
 namespace {
@@ -89,22 +91,32 @@ QPalette makeDarkPalette()
     return p;
 }
 
-bool g_capturedSystem = false;
-bool g_explicitThemeApplied = false;
-QPalette g_systemPalette;
-QString g_originalStyleName;
-QString g_originalIconTheme;
+struct SystemThemeState
+{
+    bool captured = false;
+    bool explicitApplied = false;
+    std::optional<QPalette> palette;
+    QString styleName;
+    QString iconTheme;
+};
+
+SystemThemeState &systemThemeState()
+{
+    static SystemThemeState state;
+    return state;
+}
 
 void captureSystemPalette()
 {
-    if (g_capturedSystem)
+    SystemThemeState &state = systemThemeState();
+    if (state.captured)
         return;
-    g_systemPalette = QApplication::palette();
-    g_originalStyleName = QApplication::style()->objectName();
-    if (g_originalStyleName.isEmpty())
-        g_originalStyleName = QStringLiteral("Fusion");
-    g_originalIconTheme = QIcon::themeName();
-    g_capturedSystem = true;
+    state.palette = QApplication::palette();
+    state.styleName = QApplication::style() ? QApplication::style()->objectName() : QString();
+    if (state.styleName.isEmpty())
+        state.styleName = QStringLiteral("Fusion");
+    state.iconTheme = QIcon::themeName();
+    state.captured = true;
 }
 
 void setStyleByName(const QString &name)
@@ -167,13 +179,15 @@ QString themeName(Theme theme)
 void applyTheme(Theme theme)
 {
     captureSystemPalette();
+    SystemThemeState &state = systemThemeState();
     if (theme == Theme::System) {
-        if (!g_explicitThemeApplied)
+        if (!state.explicitApplied)
             return;
-        setStyleByName(g_originalStyleName);
-        setIconThemeIfAvailable(g_originalIconTheme);
-        QApplication::setPalette(g_systemPalette);
-        g_explicitThemeApplied = false;
+        setStyleByName(state.styleName);
+        setIconThemeIfAvailable(state.iconTheme);
+        if (state.palette)
+            QApplication::setPalette(*state.palette);
+        state.explicitApplied = false;
         return;
     }
 
@@ -185,7 +199,7 @@ void applyTheme(Theme theme)
     setIconThemeIfAvailable(theme == Theme::Light ? QStringLiteral("breeze")
                                                    : QStringLiteral("breeze-dark"));
     QApplication::setPalette(theme == Theme::Light ? makeLightPalette() : makeDarkPalette());
-    g_explicitThemeApplied = true;
+    state.explicitApplied = true;
 }
 
 bool isDarkTheme()

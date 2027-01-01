@@ -124,13 +124,13 @@ private:
             case 'x': {
                 // Exactly two hex digits; QByteArray::toInt would also accept
                 // signs and whitespace ("\x-1" parsed as byte 0xFF).
-                auto hexDigit = [](char c) -> int {
-                    if (c >= '0' && c <= '9')
-                        return c - '0';
-                    if (c >= 'a' && c <= 'f')
-                        return c - 'a' + 10;
-                    if (c >= 'A' && c <= 'F')
-                        return c - 'A' + 10;
+                auto hexDigit = [](char ch) -> int {
+                    if (ch >= '0' && ch <= '9')
+                        return ch - '0';
+                    if (ch >= 'a' && ch <= 'f')
+                        return ch - 'a' + 10;
+                    if (ch >= 'A' && ch <= 'F')
+                        return ch - 'A' + 10;
                     return -1;
                 };
                 if (m_pos + 1 < m_data.size()) {
@@ -301,7 +301,7 @@ void serializeNode(QByteArray &out, const VdfNode &node, int depth)
 const VdfNode *VdfNode::child(const QString &childKey) const
 {
     for (const VdfNode &node : children) {
-        if (node.key == childKey)
+        if (node.key.compare(childKey, Qt::CaseInsensitive) == 0)
             return &node;
     }
     return nullptr;
@@ -310,7 +310,7 @@ const VdfNode *VdfNode::child(const QString &childKey) const
 VdfNode *VdfNode::child(const QString &childKey)
 {
     for (VdfNode &node : children) {
-        if (node.key == childKey)
+        if (node.key.compare(childKey, Qt::CaseInsensitive) == 0)
             return &node;
     }
     return nullptr;
@@ -348,7 +348,7 @@ bool VdfNode::setChildValue(const QString &childKey, const QString &newValue)
 bool VdfNode::removeChild(const QString &childKey)
 {
     for (int i = 0; i < children.size(); ++i) {
-        if (children.at(i).key == childKey) {
+        if (children.at(i).key.compare(childKey, Qt::CaseInsensitive) == 0) {
             children.removeAt(i);
             return true;
         }
@@ -384,14 +384,14 @@ QByteArray VdfDocument::serialize() const
 
 const VdfNode *VdfDocument::object(const QString &key) const
 {
-    if (root.key == key && root.isObject)
+    if (root.isObject && root.key.compare(key, Qt::CaseInsensitive) == 0)
         return &root;
     return root.object(key);
 }
 
 VdfNode *VdfDocument::object(const QString &key)
 {
-    if (root.key == key && root.isObject)
+    if (root.isObject && root.key.compare(key, Qt::CaseInsensitive) == 0)
         return &root;
     return root.object(key);
 }

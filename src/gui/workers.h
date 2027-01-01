@@ -73,8 +73,17 @@ protected:
             emit planReady({}, error);
             return;
         }
-        for (auto &library : m_scan.libraries)
-            library.mount = mounts.forPath(library.path);
+        for (auto &library : m_scan.libraries) {
+            const QFileInfo rootInfo(library.path);
+            const QFileInfo appsInfo(library.steamappsPath());
+            if (rootInfo.exists() && rootInfo.isDir()
+                && appsInfo.exists() && appsInfo.isDir()) {
+                library.mount = mounts.forPath(library.path);
+            } else {
+                library.mount = slm::MountInfo{};
+                library.writeAccess = false;
+            }
+        }
         const slm::MovePlan plan = slm::MovePlanner::plan(
             m_scan, m_appId, m_destination, m_options, mounts, &error, m_reserved,
             [this] { return isInterruptionRequested(); });

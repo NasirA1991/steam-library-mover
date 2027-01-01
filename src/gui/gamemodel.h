@@ -30,7 +30,7 @@ public:
 
     explicit GameTableModel(QObject *parent = nullptr);
 
-    void setScan(const slm::SteamScan &scan);
+    void setScan(const slm::SteamScan &scan, bool cached = false);
     void setLibraryFilter(const QString &libraryPath);
     void setSearchText(const QString &text);
     void setShowTools(bool show);
@@ -77,6 +77,7 @@ private:
     QString m_searchText;
     bool m_showTools = false;
     bool m_hasScan = false;
+    bool m_scanIsCached = false;
     StatusFilter m_statusFilter = StatusFilter::All;
     RuntimeFilter m_runtimeFilter = RuntimeFilter::All;
     SortMode m_sortMode = SortMode::Name;

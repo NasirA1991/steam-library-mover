@@ -32,20 +32,163 @@ QString stripDeleted(const QString &value)
     return result;
 }
 
-bool processMatchesGame(const QStringList &arguments, const QString &executable, const QString &cwd,
-                        const QString &gameDir)
+QString normalizeProcessPath(const QString &rawPath, const QString &cwd = {})
 {
-    if (!gameDir.isEmpty()) {
-        if (!executable.isEmpty() && pathIsWithin(stripDeleted(executable), gameDir))
-            return true;
-        if (!cwd.isEmpty() && pathIsWithin(cwd, gameDir))
-            return true;
-        for (const QString &argument : arguments) {
-            if (argument.startsWith(QLatin1Char('/')) && pathIsWithin(argument, gameDir))
-                return true;
+    QString path = stripDeleted(rawPath);
+    if (path.isEmpty())
+        return {};
+    if (!path.startsWith(QLatin1Char('/'))) {
+        const QString cleanCwd = stripDeleted(cwd);
+        if (!cleanCwd.startsWith(QLatin1Char('/')))
+            return {};
+        path = cleanCwd + QLatin1Char('/') + path;
+    }
+    const QFileInfo info(path);
+    if (info.exists()) {
+        const QString canonical = info.canonicalFilePath();
+        if (!canonical.isEmpty())
+            return canonical;
+    }
+    const QString cleaned = QDir::cleanPath(path);
+    QString cursor = cleaned;
+    QStringList tail;
+    while (!cursor.isEmpty() && cursor != QStringLiteral("/")) {
+        const QFileInfo cursorInfo(cursor);
+        if (cursorInfo.exists()) {
+            const QString canonical = cursorInfo.canonicalFilePath();
+            if (!canonical.isEmpty()) {
+                QString resolved = canonical;
+                for (auto it = tail.crbegin(); it != tail.crend(); ++it) {
+                    if (!resolved.endsWith(QLatin1Char('/')))
+                        resolved += QLatin1Char('/');
+                    resolved += *it;
+                }
+                return QDir::cleanPath(resolved);
+            }
+            break;
         }
+        const QFileInfo parentInfo(cursor);
+        const QString name = parentInfo.fileName();
+        const QString parent = parentInfo.path();
+        if (name.isEmpty() || parent == cursor)
+            break;
+        tail.append(name);
+        cursor = parent;
+    }
+    return cleaned;
+}
+
+bool isRuntimeHelperName(const QString &name)
+{
+    const QString lower = name.toLower();
+    if (lower == QStringLiteral("wineserver")
+        || lower == QStringLiteral("wineserver32")
+        || lower == QStringLiteral("wineserver64")
+        || lower == QStringLiteral("reaper")
+        || lower == QStringLiteral("pressure-vessel")
+        || lower == QStringLiteral("srt-bwrap")
+        || lower == QStringLiteral("pv-adverb")
+        || lower == QStringLiteral("pv-bwrap")
+        || lower == QStringLiteral("proton")
+        || lower == QStringLiteral("wine")
+        || lower == QStringLiteral("wine64")) {
+        return true;
+    }
+    return lower.startsWith(QStringLiteral("pressure-vessel-"))
+        || lower.startsWith(QStringLiteral("wine-"))
+        || lower.startsWith(QStringLiteral("wine64-"));
+}
+
+bool isReaperName(const QString &name)
+{
+    return name.compare(QStringLiteral("reaper"), Qt::CaseInsensitive) == 0;
+}
+
+bool pathMatchesPrefix(const QString &candidate, const QString &targetPrefix)
+{
+    if (candidate.isEmpty() || targetPrefix.isEmpty())
+        return false;
+    if (pathIsWithin(candidate, targetPrefix))
+        return true;
+    // When watching .../compatdata/<appid>/pfx directly, STEAM_COMPAT_DATA_PATH
+    // points at its parent directory .../compatdata/<appid>.
+    const QFileInfo targetInfo(targetPrefix);
+    if (targetInfo.fileName() == QStringLiteral("pfx")) {
+        const QString parent = QDir::cleanPath(targetInfo.path());
+        if (!parent.isEmpty() && parent != QStringLiteral("/") && candidate == parent)
+            return true;
     }
     return false;
+}
+
+QSet<QString> extractTargetAppIds(const QStringList &canonicalPrefixes)
+{
+    QSet<QString> appIds;
+    for (const QString &prefix : canonicalPrefixes) {
+        QFileInfo info(prefix);
+        if (info.fileName() == QStringLiteral("pfx"))
+            info = QFileInfo(info.path());
+        const QString appId = info.fileName();
+        if (appId.isEmpty())
+            continue;
+        bool allDigits = true;
+        for (const QChar ch : appId) {
+            if (!ch.isDigit()) {
+                allDigits = false;
+                break;
+            }
+        }
+        if (!allDigits)
+            continue;
+        if (QFileInfo(info.path()).fileName() == QStringLiteral("compatdata"))
+            appIds.insert(appId);
+    }
+    return appIds;
+}
+
+bool reaperMatchesAppId(const QStringList &arguments, const QSet<QString> &targetAppIds)
+{
+    if (targetAppIds.isEmpty())
+        return false;
+    bool sawSteamLaunch = false;
+    QString launchedAppId;
+    for (const QString &arg : arguments) {
+        if (arg == QStringLiteral("SteamLaunch")) {
+            sawSteamLaunch = true;
+        } else if (arg.startsWith(QStringLiteral("AppId="), Qt::CaseInsensitive)) {
+            launchedAppId = arg.mid(6).trimmed();
+        }
+    }
+    return sawSteamLaunch && !launchedAppId.isEmpty() && targetAppIds.contains(launchedAppId);
+}
+
+QString extractPathFromArgument(const QString &argument, bool allowOptionValues)
+{
+    if (argument.startsWith(QLatin1Char('/')))
+        return argument;
+    if (!allowOptionValues)
+        return {};
+    const int eq = argument.indexOf(QLatin1Char('='));
+    if (eq <= 0)
+        return {};
+    const QString key = argument.left(eq);
+    QString rhs = argument.mid(eq + 1);
+    if (rhs.startsWith(QLatin1Char('/'))) {
+        if (key == QStringLiteral("--filesystem")) {
+            if (rhs.endsWith(QStringLiteral(":ro")) || rhs.endsWith(QStringLiteral(":rw")))
+                rhs.chop(3);
+            else if (rhs.endsWith(QStringLiteral(":create")))
+                rhs.chop(7);
+        }
+        return rhs;
+    }
+    const int eq2 = rhs.indexOf(QLatin1Char('='));
+    if (eq2 > 0) {
+        const QString rhs2 = rhs.mid(eq2 + 1);
+        if (rhs2.startsWith(QLatin1Char('/')))
+            return rhs2;
+    }
+    return {};
 }
 
 QStringList readNullSeparated(const QString &path)
@@ -61,6 +204,135 @@ QStringList readNullSeparated(const QString &path)
             result.append(QString::fromUtf8(part));
     }
     return result;
+}
+
+void evaluateProcess(const ProcessSnapshot &process, const QStringList &canonicalPrefixes,
+                     const QStringList &canonicalGameDirs, const QSet<QString> &targetAppIds,
+                     ProcessUsage *usage)
+{
+    const QString first = process.arguments.value(0);
+    const QString firstBase = baseName(first);
+    const QString executable = normalizeProcessPath(process.executable);
+    const QString executableBase = baseName(executable);
+    const QString cwd = normalizeProcessPath(process.cwd);
+    const QString comm = process.comm.trimmed();
+    const QString displayName = !firstBase.isEmpty() ? firstBase
+        : (!comm.isEmpty() ? comm : executableBase);
+    const QString userLabel = QStringLiteral("PID %1 (%2)").arg(process.pid).arg(displayName);
+
+    // Match only the executable or the kernel-recorded process name. Scanning
+    // every argument makes `less steam` or `grep steam` look like Steam.
+    const bool steamProcess = isSteamProcessName(executableBase)
+        || isSteamProcessName(comm)
+        || isSteamProcessName(firstBase);
+    if (steamProcess) {
+        usage->steamRunning = true;
+        usage->steamPids.append(process.pid);
+        usage->steamNames.append(displayName);
+    }
+
+    // Helper names alone (wineserver, reaper, pressure-vessel) do not prove a
+    // Steam game or target prefix is active; require matching game/prefix evidence.
+    const bool runtimeHelper = isRuntimeHelperName(executableBase)
+        || isRuntimeHelperName(comm)
+        || isRuntimeHelperName(firstBase);
+    const bool reaperProcess = isReaperName(executableBase)
+        || isReaperName(comm)
+        || isReaperName(firstBase);
+
+    bool prefixMatch = false;
+    bool gameMatch = false;
+
+    const auto matchesAnyPrefix = [&](const QString &candidate) {
+        for (const QString &prefix : canonicalPrefixes) {
+            if (pathMatchesPrefix(candidate, prefix))
+                return true;
+        }
+        return false;
+    };
+    const auto matchesAnyGame = [&](const QString &candidate) {
+        if (candidate.isEmpty())
+            return false;
+        for (const QString &gameDir : canonicalGameDirs) {
+            if (!gameDir.isEmpty() && pathIsWithin(candidate, gameDir))
+                return true;
+        }
+        return false;
+    };
+
+    if (!canonicalPrefixes.isEmpty() || !canonicalGameDirs.isEmpty()) {
+        static const QString kCompatDataKey = QStringLiteral("STEAM_COMPAT_DATA_PATH=");
+        static const QString kWinePrefixKey = QStringLiteral("WINEPREFIX=");
+        static const QString kCompatInstallKey = QStringLiteral("STEAM_COMPAT_INSTALL_PATH=");
+
+        for (const QString &entry : process.environment) {
+            if (!prefixMatch && !canonicalPrefixes.isEmpty()) {
+                if (entry.startsWith(kCompatDataKey)) {
+                    const QString value =
+                        normalizeProcessPath(entry.mid(kCompatDataKey.size()), cwd);
+                    if (matchesAnyPrefix(value))
+                        prefixMatch = true;
+                } else if (entry.startsWith(kWinePrefixKey)) {
+                    const QString value =
+                        normalizeProcessPath(entry.mid(kWinePrefixKey.size()), cwd);
+                    if (matchesAnyPrefix(value))
+                        prefixMatch = true;
+                }
+            }
+            if (!gameMatch && !canonicalGameDirs.isEmpty()
+                && entry.startsWith(kCompatInstallKey)) {
+                const QString value =
+                    normalizeProcessPath(entry.mid(kCompatInstallKey.size()), cwd);
+                if (matchesAnyGame(value))
+                    gameMatch = true;
+            }
+            if ((prefixMatch || canonicalPrefixes.isEmpty())
+                && (gameMatch || canonicalGameDirs.isEmpty())) {
+                break;
+            }
+        }
+    }
+
+    if (!prefixMatch && !canonicalPrefixes.isEmpty()) {
+        if (matchesAnyPrefix(executable) || matchesAnyPrefix(cwd))
+            prefixMatch = true;
+        if (!prefixMatch && runtimeHelper) {
+            for (const QString &argument : process.arguments) {
+                const QString candidate =
+                    normalizeProcessPath(extractPathFromArgument(argument, true), cwd);
+                if (matchesAnyPrefix(candidate)) {
+                    prefixMatch = true;
+                    break;
+                }
+            }
+        }
+        if (!prefixMatch && reaperProcess && reaperMatchesAppId(process.arguments, targetAppIds))
+            prefixMatch = true;
+    }
+
+    if (!gameMatch && !canonicalGameDirs.isEmpty()) {
+        if (matchesAnyGame(executable) || matchesAnyGame(cwd))
+            gameMatch = true;
+        if (!gameMatch) {
+            for (const QString &argument : process.arguments) {
+                const QString candidate =
+                    normalizeProcessPath(extractPathFromArgument(argument, runtimeHelper), cwd);
+                if (matchesAnyGame(candidate)) {
+                    gameMatch = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (prefixMatch) {
+        usage->prefixInUse = true;
+        usage->prefixUsers.append(userLabel);
+    }
+    if (gameMatch) {
+        usage->gameInUse = true;
+        usage->gameUsers.append(userLabel);
+    }
 }
 
 } // namespace
@@ -82,34 +354,48 @@ void setProcessInspectorForTesting(ProcessInspector inspector)
     g_testInspector = std::move(inspector);
 }
 
+ProcessUsage inspectProcessSnapshots(const QVector<ProcessSnapshot> &processes,
+                                     const QStringList &prefixes,
+                                     const QStringList &gameDirs)
+{
+    ProcessUsage usage;
+    QStringList canonicalPrefixes;
+    for (const QString &prefix : prefixes) {
+        const QString normalized = normalizeProcessPath(prefix);
+        if (!normalized.isEmpty())
+            canonicalPrefixes.append(normalized);
+    }
+    QStringList canonicalGameDirs;
+    for (const QString &dir : gameDirs) {
+        const QString normalized = normalizeProcessPath(dir);
+        if (!normalized.isEmpty())
+            canonicalGameDirs.append(normalized);
+    }
+    const QSet<QString> targetAppIds = extractTargetAppIds(canonicalPrefixes);
+
+    for (const ProcessSnapshot &process : processes)
+        evaluateProcess(process, canonicalPrefixes, canonicalGameDirs, targetAppIds, &usage);
+
+    std::sort(usage.steamPids.begin(), usage.steamPids.end());
+    usage.steamPids.erase(std::unique(usage.steamPids.begin(), usage.steamPids.end()),
+                          usage.steamPids.end());
+    usage.steamNames.removeDuplicates();
+    usage.prefixUsers.removeDuplicates();
+    usage.gameUsers.removeDuplicates();
+    return usage;
+}
+
 ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &gameDirs,
                               const std::function<bool()> &cancel)
 {
     if (g_testInspector)
         return g_testInspector(prefixes, gameDirs);
 
-    ProcessUsage usage;
     const qint64 self = QCoreApplication::applicationPid();
     QDir proc(QStringLiteral("/proc"));
     const QStringList entries = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
     QSet<qint64> seenPids;
-
-    const QStringList canonicalPrefixes = [&]() {
-        QStringList result;
-        for (const QString &prefix : prefixes) {
-            if (!prefix.isEmpty())
-                result.append(canonicalOrAbsolute(prefix));
-        }
-        return result;
-    }();
-    const QStringList canonicalGameDirs = [&]() {
-        QStringList result;
-        for (const QString &dir : gameDirs) {
-            if (!dir.isEmpty())
-                result.append(canonicalOrAbsolute(dir));
-        }
-        return result;
-    }();
+    QVector<ProcessSnapshot> snapshots;
 
     for (const QString &entry : entries) {
         if (cancel && cancel())
@@ -125,81 +411,29 @@ ProcessUsage inspectProcesses(const QStringList &prefixes, const QStringList &ga
         if (arguments.isEmpty())
             continue; // kernel thread or unreadable
 
-        QString executable;
+        ProcessSnapshot snapshot;
+        snapshot.pid = pid;
+        snapshot.arguments = arguments;
+
         const QFileInfo exeInfo(procPath + QStringLiteral("/exe"));
-        executable = exeInfo.isSymLink() ? exeInfo.symLinkTarget() : QString();
-        if (executable.isEmpty()) {
-            const QByteArray target = QFile::symLinkTarget(procPath + QStringLiteral("/exe")).toUtf8();
-            executable = QString::fromUtf8(target);
-        }
+        snapshot.executable = exeInfo.isSymLink() ? exeInfo.symLinkTarget() : QString();
+        if (snapshot.executable.isEmpty())
+            snapshot.executable = QFile::symLinkTarget(procPath + QStringLiteral("/exe"));
 
-        QString cwd;
         const QFileInfo cwdInfo(procPath + QStringLiteral("/cwd"));
-        cwd = cwdInfo.isSymLink() ? cwdInfo.symLinkTarget() : QString();
+        snapshot.cwd = cwdInfo.isSymLink() ? cwdInfo.symLinkTarget() : QString();
+        if (snapshot.cwd.isEmpty())
+            snapshot.cwd = QFile::symLinkTarget(procPath + QStringLiteral("/cwd"));
 
-        const QString first = arguments.value(0);
-        const QString firstBase = baseName(first);
-        // Match only the executable or the kernel-recorded process name. Scanning
-        // every argument makes `less steam` or `grep steam` look like Steam.
-        QString comm;
         QFile commFile(procPath + QStringLiteral("/comm"));
         if (commFile.open(QIODevice::ReadOnly))
-            comm = QString::fromUtf8(commFile.read(256)).trimmed();
-        const QString executableBase = baseName(executable);
-        const bool steamProcess = isSteamProcessName(executableBase)
-            || isSteamProcessName(comm)
-            || isSteamProcessName(firstBase);
+            snapshot.comm = QString::fromUtf8(commFile.read(256)).trimmed();
 
-        if (steamProcess) {
-            usage.steamRunning = true;
-            usage.steamPids.append(pid);
-            usage.steamNames.append(firstBase);
-        }
-
-        const QString environPath = procPath + QStringLiteral("/environ");
-        QFile environ(environPath);
-        if (environ.open(QIODevice::ReadOnly)) {
-            const QByteArray envData = environ.readAll();
-            const QList<QByteArray> vars = envData.split('\0');
-            for (const QByteArray &var : vars) {
-                if (!var.startsWith("STEAM_COMPAT_DATA_PATH="))
-                    continue;
-                const QString value = QString::fromUtf8(var.mid(23));
-                const QString canonical = canonicalOrAbsolute(value);
-                for (const QString &prefix : canonicalPrefixes) {
-                    if (!prefix.isEmpty()
-                        && (canonical == prefix || pathIsWithin(canonical, prefix)
-                            || pathIsWithin(prefix, canonical))) {
-                        usage.prefixInUse = true;
-                        usage.prefixUsers.append(QStringLiteral("PID %1 (%2)").arg(pid).arg(firstBase));
-                        break;
-                    }
-                }
-            }
-        }
-
-        const bool gameMatch = processMatchesGame(arguments, executable, cwd, canonicalGameDirs.value(0));
-        bool anyGame = gameMatch;
-        if (!anyGame) {
-            for (int i = 1; i < canonicalGameDirs.size(); ++i) {
-                if (processMatchesGame(arguments, executable, cwd, canonicalGameDirs.at(i))) {
-                    anyGame = true;
-                    break;
-                }
-            }
-        }
-        if (anyGame) {
-            usage.gameInUse = true;
-            usage.gameUsers.append(QStringLiteral("PID %1 (%2)").arg(pid).arg(firstBase));
-        }
+        snapshot.environment = readNullSeparated(procPath + QStringLiteral("/environ"));
+        snapshots.append(std::move(snapshot));
     }
 
-    usage.steamPids.erase(std::unique(usage.steamPids.begin(), usage.steamPids.end()),
-                          usage.steamPids.end());
-    usage.steamNames.removeDuplicates();
-    usage.prefixUsers.removeDuplicates();
-    usage.gameUsers.removeDuplicates();
-    return usage;
+    return inspectProcessSnapshots(snapshots, prefixes, gameDirs);
 }
 
 QString steamShutdownCommand(InstallKind kind)

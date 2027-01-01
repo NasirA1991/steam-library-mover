@@ -1,100 +1,97 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-#
-# Destructive, root-only NTFS integration test. Creates two loopback NTFS
-# images and a disposable Steam root. Never points at a real Steam library.
-#
-# Usage: sudo tests/manual/ntfs-loop.sh [path-to-steam-library-mover-cli]
-#
+# Run as a normal user. Without two mounted NTFS directories, use loop images.
+# Usage: tests/manual/ntfs-loop.sh [cli [mounted-ntfs-a mounted-ntfs-b]]
 set -euo pipefail
-
-if [[ ${EUID} -ne 0 ]]; then
-    echo "Run as root (loop mounts are required)." >&2
-    exit 1
-fi
+die() { echo "$*" >&2; exit 1; }
+(( EUID != 0 )) || die "Run as a regular user."
+(( $# == 0 || $# == 1 || $# == 3 )) || die "Expected a CLI path and optionally two drives."
 CLI=${1:-"$(cd "$(dirname "$0")/../.." && pwd)/build/steam-library-mover-cli"}
-[[ -x "$CLI" ]] || { echo "CLI not found/executable: $CLI" >&2; exit 1; }
-command -v mount.ntfs-3g >/dev/null || command -v ntfs-3g >/dev/null || {
-    echo "ntfs-3g is required." >&2; exit 1;
-}
-
-ROOT=$(mktemp -d /tmp/slm-ntfs-test.XXXXXX)
-IMAGE_A="$ROOT/a.img"
-IMAGE_B="$ROOT/b.img"
-MNT_A="$ROOT/mnt-a"
-MNT_B="$ROOT/mnt-b"
+[[ -x "$CLI" ]] || die "CLI not found: $CLI"
+unset SLM_MOUNTINFO_FILE
+ROOT=$(mktemp -d "$HOME/.slm-ntfs.XXXXXXXX")
 STEAM="$ROOT/steam"
-LOOP_A=""
-LOOP_B=""
+export SLM_STATE_DIR="$ROOT/state"
+LIB_A="" LIB_B=""
 cleanup() {
-    set +e
-    [[ -n "$LOOP_A" ]] && umount "$MNT_A" 2>/dev/null
-    [[ -n "$LOOP_B" ]] && umount "$MNT_B" 2>/dev/null
-    [[ -n "$LOOP_A" ]] && losetup -d "$LOOP_A" 2>/dev/null
-    [[ -n "$LOOP_B" ]] && losetup -d "$LOOP_B" 2>/dev/null
-    rm -rf "$ROOT"
+    local dir
+    for dir in "$LIB_A" "$LIB_B"; do
+        if [[ -n $dir && $dir == */.slm-test.* ]]; then
+            rm -rf --one-file-system -- "$dir"
+        fi
+    done
+    for dir in "$ROOT/a" "$ROOT/b"; do
+        if [[ -d $dir ]] && mountpoint -q "$dir"; then
+            sudo umount "$dir" || { echo "Unmount failed. Preserved $ROOT" >&2; exit 1; }
+        fi
+        # A still-mounted directory cannot be removed with rmdir.
+        if [[ -d $dir ]]; then rmdir "$dir" || exit 1; fi
+    done
+    rm -rf --one-file-system -- "$ROOT"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+case $(findmnt -n -o FSTYPE -T "$ROOT") in
+    ext4|btrfs|xfs|f2fs|zfs) ;;
+    *) die "Use a persistent Linux filesystem for HOME." ;;
+esac
+if (( $# == 3 )); then
+    A=$(realpath -e -- "$2")
+    B=$(realpath -e -- "$3")
+    for drive in "$A" "$B"; do
+        [[ -d $drive && -w $drive ]] || die "Drive is unavailable."
+        case $(findmnt -n -o FSTYPE -T "$drive") in
+            ntfs|ntfs3|fuseblk) ;;
+            *) die "Expected an NTFS drive." ;;
+        esac
+    done
+    [[ $(stat -c %d "$A") != "$(stat -c %d "$B")" ]] || die "Choose distinct filesystems."
+else
+    command -v mkfs.ntfs >/dev/null || die "Install ntfs-3g for loop testing."
+    A="$ROOT/a"
+    B="$ROOT/b"
+    for drive in "$A" "$B"; do
+        mkdir "$drive"
+        truncate -s 2G "$drive.img"
+        mkfs.ntfs -F -q "$drive.img"
+        sudo mount -t ntfs-3g -o "loop,uid=$(id -u),gid=$(id -g),umask=022" "$drive.img" "$drive"
+    done
+fi
+LIB_A=$(mktemp -d "$A/.slm-test.XXXXXXXX")
+LIB_B=$(mktemp -d "$B/.slm-test.XXXXXXXX")
+mkdir -p "$STEAM/steamapps/compatdata/999999/pfx" "$STEAM/steamapps/common" \
+         "$LIB_A/steamapps/common/Test Game" "$LIB_A/steamapps/common/Keep A" \
+         "$LIB_A/steamapps/shadercache/999999" "$LIB_B/steamapps/common/Keep B"
+ln -s "$STEAM/steamapps/compatdata" "$LIB_A/steamapps/compatdata"
+ln -s "$STEAM/steamapps/compatdata" "$LIB_B/steamapps/compatdata"
+printf 'game payload\n' > "$LIB_A/steamapps/common/Test Game/game.dat"
+printf 'keep-a\n'       > "$LIB_A/steamapps/common/Keep A/keep.dat"
+printf 'keep-b\n'       > "$LIB_B/steamapps/common/Keep B/keep.dat"
+printf 'prefix data\n'  > "$STEAM/steamapps/compatdata/999999/pfx/system.reg"
+printf 'shader\n'       > "$LIB_A/steamapps/shadercache/999999/cache.bin"
+printf '"AppState"\n{\n    "appid" "999999"\n    "name" "Test Game"\n    "StateFlags" "4"\n    "installdir" "Test Game"\n    "SizeOnDisk" "13"\n}\n' \
+    > "$LIB_A/steamapps/appmanifest_999999.acf"
+vdf_lib() { printf '    "%s"\n    {\n        "path" "%s"\n        "label" "%s"\n        "apps" { %s }\n    }\n' "$@"; }
+{ printf '"libraryfolders"\n{\n'; vdf_lib 0 "$STEAM" "" ""; vdf_lib 1 "$LIB_A" "ntfs A" '"999999" "13"'; vdf_lib 2 "$LIB_B" "ntfs B" ""; printf '}\n'; } \
+    > "$STEAM/steamapps/libraryfolders.vdf"
 
-mkdir -p "$MNT_A" "$MNT_B" "$STEAM/steamapps/compatdata/999999/pfx" \
-         "$STEAM/steamapps/common" "$MNT_A/steamapps/common/Test Game" \
-         "$MNT_A/steamapps/shadercache/999999" "$MNT_B/steamapps"
-truncate -s 2G "$IMAGE_A" "$IMAGE_B"
-mkfs.ntfs -F -q "$IMAGE_A"
-mkfs.ntfs -F -q "$IMAGE_B"
-LOOP_A=$(losetup -f --show "$IMAGE_A")
-LOOP_B=$(losetup -f --show "$IMAGE_B")
-mount -t ntfs-3g -o uid=0,gid=0,umask=022 "$LOOP_A" "$MNT_A"
-mount -t ntfs-3g -o uid=0,gid=0,umask=022 "$LOOP_B" "$MNT_B"
-
-ln -s "$STEAM/steamapps/compatdata" "$MNT_A/steamapps/compatdata"
-ln -s "$STEAM/steamapps/compatdata" "$MNT_B/steamapps/compatdata"
-
-printf 'game payload\n' > "$MNT_A/steamapps/common/Test Game/game.dat"
-printf 'prefix data\n' > "$STEAM/steamapps/compatdata/999999/pfx/system.reg"
-printf 'shader\n' > "$MNT_A/steamapps/shadercache/999999/cache.bin"
-cat > "$MNT_A/steamapps/appmanifest_999999.acf" <<'EOF'
-"AppState"
-{
-    "appid" "999999"
-    "name" "Test Game"
-    "StateFlags" "4"
-    "installdir" "Test Game"
-    "SizeOnDisk" "13"
+assert_app_at() {
+    local dst=$1 src=$2
+    [[ -f "$dst/steamapps/appmanifest_999999.acf" && ! -e "$src/steamapps/appmanifest_999999.acf" ]] || die "Manifest check failed"
+    [[ "$(cat "$dst/steamapps/common/Test Game/game.dat")" == "game payload" && ! -e "$src/steamapps/common/Test Game" ]] || die "Game payload check failed"
+    [[ $(cat "$dst/steamapps/shadercache/999999/cache.bin") == shader ]]
+    [[ ! -e "$src/steamapps/shadercache/999999" ]]
+    [[ $(cat "$STEAM/steamapps/compatdata/999999/pfx/system.reg") == "prefix data" ]]
+    [[ $(cat "$LIB_A/steamapps/common/Keep A/keep.dat") == keep-a ]]
+    [[ $(cat "$LIB_B/steamapps/common/Keep B/keep.dat") == keep-b ]]
 }
-EOF
-cat > "$STEAM/steamapps/libraryfolders.vdf" <<EOF
-"libraryfolders"
-{
-    "0"
-    {
-        "path" "$STEAM"
-        "label" ""
-        "apps" { "999999" "13" }
-    }
-    "1"
-    {
-        "path" "$MNT_A"
-        "label" "loop A"
-        "apps" { }
-    }
-    "2"
-    {
-        "path" "$MNT_B"
-        "label" "loop B"
-        "apps" { }
-    }
+move_game() {
+    local args=(--steam-root "$STEAM" --appid 999999 --to "$1" --allow-ntfs)
+    "$CLI" plan "${args[@]}"
+    "$CLI" move "${args[@]}" --yes
+    assert_app_at "$1" "$2"
 }
-EOF
-
-export SLM_STATE_DIR="$ROOT/state"
-"$CLI" list --steam-root "$STEAM"
-"$CLI" plan --steam-root "$STEAM" --appid 999999 --to "$MNT_B" --allow-ntfs
-"$CLI" move --steam-root "$STEAM" --appid 999999 --to "$MNT_B" --allow-ntfs --yes
-
-test -f "$MNT_B/steamapps/appmanifest_999999.acf"
-test -f "$MNT_B/steamapps/common/Test Game/game.dat"
-test ! -e "$MNT_A/steamapps/common/Test Game"
-test ! -e "$MNT_A/steamapps/appmanifest_999999.acf"
-test -f "$STEAM/steamapps/compatdata/999999/pfx/system.reg"
-echo "NTFS loop move test passed."
+move_game "$LIB_B" "$LIB_A"
+move_game "$LIB_A" "$LIB_B"
+echo "NTFS round trip passed."

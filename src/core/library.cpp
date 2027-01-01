@@ -116,20 +116,31 @@ LibraryLoadResult loadLibraries(const SteamRoot &root, const MountTable &mounts)
             continue;
         seenPaths.insert(library.path);
 
-        if (!directoryExists(library.path)) {
+        const bool libraryExists = directoryExists(library.path);
+        const QString steamappsPath = joinPath(library.path, QStringLiteral("steamapps"));
+        const bool steamappsExists = libraryExists && directoryExists(steamappsPath);
+
+        if (!libraryExists) {
             result.issues.append({Severity::Warning, QStringLiteral("library-missing"),
                                   QStringLiteral("Library path is not available: %1").arg(library.rawPath),
                                   QStringLiteral("Mount the drive, then rescan.")});
         }
-        if (!directoryExists(joinPath(library.path, QStringLiteral("steamapps")))) {
+        if (!steamappsExists) {
             result.issues.append({Severity::Warning, QStringLiteral("steamapps-missing"),
                                   QStringLiteral("Not a Steam library: %1").arg(library.rawPath),
                                   QStringLiteral("The steamapps directory is missing.")});
         }
 
-        library.mount = mounts.forPath(library.path);
-        library.writeAccess = writable(joinPath(library.path, QStringLiteral("steamapps")));
-        library.compatdata = inspectCompatData(library, mounts);
+        if (steamappsExists) {
+            library.mount = mounts.forPath(library.path);
+            library.writeAccess = writable(steamappsPath);
+            library.compatdata = inspectCompatData(library, mounts);
+        } else {
+            library.mount = MountInfo{};
+            library.writeAccess = false;
+            library.compatdata = CompatDataInfo{};
+            library.compatdata.path = library.compatdataPath();
+        }
         result.libraries.append(library);
     }
 
@@ -141,9 +152,17 @@ LibraryLoadResult loadLibraries(const SteamRoot &root, const MountTable &mounts)
         rootLibrary.path = rootLibraryPath;
         rootLibrary.rootPath = root.path;
         rootLibrary.vdfKey = QStringLiteral("__root");
-        rootLibrary.mount = mounts.forPath(rootLibrary.path);
-        rootLibrary.writeAccess = writable(joinPath(rootLibrary.path, QStringLiteral("steamapps")));
-        rootLibrary.compatdata = inspectCompatData(rootLibrary, mounts);
+        const QString rootSteamapps = joinPath(rootLibrary.path, QStringLiteral("steamapps"));
+        if (directoryExists(rootLibrary.path) && directoryExists(rootSteamapps)) {
+            rootLibrary.mount = mounts.forPath(rootLibrary.path);
+            rootLibrary.writeAccess = writable(rootSteamapps);
+            rootLibrary.compatdata = inspectCompatData(rootLibrary, mounts);
+        } else {
+            rootLibrary.mount = MountInfo{};
+            rootLibrary.writeAccess = false;
+            rootLibrary.compatdata = CompatDataInfo{};
+            rootLibrary.compatdata.path = rootLibrary.compatdataPath();
+        }
         result.libraries.append(rootLibrary);
     }
 

@@ -21,15 +21,136 @@ namespace slm::fsutil {
 
 namespace {
 
+QString errnoString(int err)
+{
+    return QString::fromLocal8Bit(::strerror(err));
+}
+
 QString errnoString()
 {
-    return QString::fromLocal8Bit(::strerror(errno));
+    return errnoString(errno);
+}
+
+bool writePrivateFileAtomic(const QString &path, const QByteArray &data, mode_t mode,
+                            QString *error)
+{
+    const QString parentDir = QFileInfo(path).absolutePath();
+    const QByteArray encodedPath = QFile::encodeName(path);
+
+    QString tempPath;
+    QByteArray encodedTemp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tempPath = parentDir + QStringLiteral("/.slm-tmp-") + uniqueSuffix();
+        encodedTemp = QFile::encodeName(tempPath);
+        fd = ::open(encodedTemp.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+        if (fd >= 0 || errno != EEXIST)
+            break;
+    }
+    if (fd < 0) {
+        if (error)
+            *error = QStringLiteral("Cannot open %1 for writing: %2").arg(path, errnoString());
+        return false;
+    }
+
+    auto cleanup = [&] {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        ::unlink(encodedTemp.constData());
+    };
+
+    if (::fchmod(fd, mode) != 0) {
+        const int savedErrno = errno;
+        cleanup();
+        if (error) {
+            *error = QStringLiteral("Cannot set private permissions on %1: %2")
+                         .arg(path, errnoString(savedErrno));
+        }
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        const int savedErrno = errno;
+        cleanup();
+        if (error) {
+            *error = QStringLiteral("Cannot confirm private permissions on %1: %2")
+                         .arg(path, errnoString(savedErrno));
+        }
+        return false;
+    }
+    if ((st.st_mode & 0777) != mode) {
+        cleanup();
+        if (error) {
+            *error = QStringLiteral("Filesystem did not enforce private permissions on %1")
+                         .arg(path);
+        }
+        return false;
+    }
+
+    qsizetype written = 0;
+    while (written < data.size()) {
+        const ssize_t rc = ::write(fd, data.constData() + written,
+                                   static_cast<size_t>(data.size() - written));
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            const int savedErrno = errno;
+            cleanup();
+            if (error)
+                *error = QStringLiteral("Cannot write %1: %2").arg(path, errnoString(savedErrno));
+            return false;
+        }
+        written += rc;
+    }
+
+    errno = 0;
+    if (::fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) {
+        const int savedErrno = errno;
+        cleanup();
+        if (error)
+            *error = QStringLiteral("Cannot sync %1: %2").arg(path, errnoString(savedErrno));
+        return false;
+    }
+
+    const int closeRc = ::close(fd);
+    const int closeErrno = errno;
+    fd = -1;
+    if (closeRc != 0) {
+        ::unlink(encodedTemp.constData());
+        if (error)
+            *error = QStringLiteral("Cannot close %1: %2").arg(path, errnoString(closeErrno));
+        return false;
+    }
+
+    if (::rename(encodedTemp.constData(), encodedPath.constData()) != 0) {
+        const int savedErrno = errno;
+        ::unlink(encodedTemp.constData());
+        if (error)
+            *error = QStringLiteral("Cannot commit %1: %2").arg(path, errnoString(savedErrno));
+        return false;
+    }
+
+    struct stat finalSt {};
+    if (::lstat(encodedPath.constData(), &finalSt) != 0 || (finalSt.st_mode & 0077) != 0) {
+        if (error) {
+            *error = QStringLiteral("Filesystem did not preserve private permissions on %1")
+                         .arg(path);
+        }
+        return false;
+    }
+
+    return fsyncDir(parentDir, error);
 }
 
 } // namespace
 
 bool writeFileAtomic(const QString &path, const QByteArray &data, int mode, QString *error)
 {
+    if (mode >= 0 && (mode & 0077) == 0)
+        return writePrivateFileAtomic(path, data, static_cast<mode_t>(mode & 0777), error);
+
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -49,7 +170,8 @@ bool writeFileAtomic(const QString &path, const QByteArray &data, int mode, QStr
         return false;
     }
     if (mode >= 0) {
-        // Modes are best-effort: NTFS/FUSE destinations may not support chmod.
+        // Non-private Steam metadata modes are best-effort: NTFS/FUSE
+        // destinations may not support chmod.
         ::chmod(QFile::encodeName(path).constData(), static_cast<mode_t>(mode));
     }
     return fsyncDir(QFileInfo(path).absolutePath(), error);
@@ -64,12 +186,15 @@ bool fsyncDir(const QString &dir, QString *error)
             *error = QStringLiteral("Cannot open directory %1: %2").arg(dir, errnoString());
         return false;
     }
+    errno = 0;
     const int rc = ::fsync(fd);
     const int savedErrno = errno;
     ::close(fd);
     if (rc != 0 && savedErrno != EINVAL && savedErrno != ENOTSUP) {
-        if (error)
-            *error = QStringLiteral("Cannot fsync directory %1: %2").arg(dir, errnoString());
+        if (error) {
+            *error = QStringLiteral("Cannot fsync directory %1: %2")
+                         .arg(dir, errnoString(savedErrno));
+        }
         return false;
     }
     return true;
@@ -150,12 +275,14 @@ bool unlinkAtPath(int parentFd, const QByteArray &name, const QString &display,
 {
     if (::unlinkat(parentFd, name.constData(), 0) == 0 || errno == ENOENT)
         return true;
-    if (errno == EACCES && ensureWritable && ensureWritable()) {
+    int savedErrno = errno;
+    if (savedErrno == EACCES && ensureWritable && ensureWritable()) {
         if (::unlinkat(parentFd, name.constData(), 0) == 0 || errno == ENOENT)
             return true;
+        savedErrno = errno;
     }
     if (error)
-        *error = QStringLiteral("Cannot remove %1: %2").arg(display, errnoString());
+        *error = QStringLiteral("Cannot remove %1: %2").arg(display, errnoString(savedErrno));
     return false;
 }
 
@@ -314,16 +441,22 @@ bool removeDirectoryEntry(int parentFd, const QByteArray &name, const QString &d
         const QString childDisplay = display + QLatin1Char('/') + QFile::decodeName(childName);
         struct stat st {};
         if (::fstatat(dirFd, childName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == EACCES && ensureSelfWritable()
-                && ::fstatat(dirFd, childName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            int savedErrno = errno;
+            if (savedErrno == EACCES && ensureSelfWritable()) {
+                if (::fstatat(dirFd, childName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+                    savedErrno = 0;
+                else
+                    savedErrno = errno;
+            }
+            if (savedErrno == 0) {
                 // Retry succeeded after granting owner rwx on this owned directory.
-            } else if (errno == ENOENT) {
+            } else if (savedErrno == ENOENT) {
                 continue;
             } else {
                 if (ok) {
                     ok = false;
                     firstError = QStringLiteral("Cannot inspect %1: %2")
-                                     .arg(childDisplay, errnoString());
+                                     .arg(childDisplay, errnoString(savedErrno));
                 }
                 continue;
             }
@@ -361,10 +494,17 @@ bool removeDirectoryEntry(int parentFd, const QByteArray &name, const QString &d
     // Keep the original descriptor open until rmdir succeeds. Even if a
     // concurrent rename moves the directory, restore permissions on that inode.
     if (ok && ::unlinkat(parentFd, name.constData(), AT_REMOVEDIR) != 0 && errno != ENOENT) {
-        const bool retry = errno == EACCES && ensureParentWritable && ensureParentWritable();
-        if (!retry || (::unlinkat(parentFd, name.constData(), AT_REMOVEDIR) != 0 && errno != ENOENT)) {
+        int savedErrno = errno;
+        bool removed = false;
+        if (savedErrno == EACCES && ensureParentWritable && ensureParentWritable()) {
+            removed = (::unlinkat(parentFd, name.constData(), AT_REMOVEDIR) == 0 || errno == ENOENT);
+            if (!removed)
+                savedErrno = errno;
+        }
+        if (!removed) {
             ok = false;
-            firstError = QStringLiteral("Cannot remove directory %1: %2").arg(display, errnoString());
+            firstError = QStringLiteral("Cannot remove directory %1: %2")
+                             .arg(display, errnoString(savedErrno));
         }
     }
     if (!ok && modeChanged && ::fchmod(dirFd, origMode) != 0)

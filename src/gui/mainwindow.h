@@ -50,10 +50,12 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void handleCloseRequest(QCloseEvent *event, bool savingSession);
 
 private slots:
     void rescan();
     void onRootChanged(int index);
+    void applyCachedScan(const slm::SteamScan &scan);
     void onScanReady(const slm::SteamScan &scan, const QString &error);
     void onLibrarySelected();
     void onSelectionChanged();
@@ -91,7 +93,6 @@ private:
     void stopWorkers();
     void resetSizes();
     void buildUi();
-    void applyCachedScan(const slm::SteamScan &scan);
     void populateRoots();
     void populateLibraries();
     void populateDestinations();

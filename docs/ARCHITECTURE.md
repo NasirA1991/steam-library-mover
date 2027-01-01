@@ -82,7 +82,9 @@ Mount parsing reads metadata only. Path lookups probe the selected filesystem fo
 information. The details panel runs one size scan at a time and discards results from earlier library
 scans. Closing interrupts background work and stops artwork requests. The GUI continues processing
 events while workers finish, including any move that has reached its metadata commit. A blocked system
-call on a library drive can still delay exit.
+call on a library drive can still delay exit. If Qt identifies a session shutdown during
+a move or recovery, the window declines the close request without cancelling the worker
+or opening a confirmation dialog. Forced process termination can bypass this handler.
 
 Sleep inhibition uses short-timeout blocking D-Bus calls, so a hung
 system bus can delay a move's start or finish by up to a few seconds.
@@ -97,8 +99,10 @@ otherwise a readable name from the mount path.
 - `InstanceLock` takes an exclusive `flock` on `/run/lock/steam-library-mover.lock`, falling back to
   `/tmp/steam-library-mover.lock` when the system lock directory is not writable. A second GUI or CLI
   instance is refused while the lock is held.
-- Planning checks for Steam, the game and Proton/Wine prefix users. Execution rechecks at start, and
-  the executor polls every 30 seconds during copy and verification. A process that appears mid-move
+- Planning checks for Steam, the game and Proton/Wine prefix users. Prefix detection
+  checks both `STEAM_COMPAT_DATA_PATH` and `WINEPREFIX` against the watched paths.
+  The executor checks at startup and every 30 seconds during copy and verification.
+  A process that appears mid-move
   stops the operation before the manifest commit so it can be resumed after the process exits.
 - Mount state and free space are revalidated at execute start and immediately before commit. Resume
   additionally compares the current `libraryfolders.vdf` and game manifest with the operation's
@@ -107,7 +111,8 @@ otherwise a readable name from the mount path.
 ## VDF handling
 
 The parser stores an ordered tree of keys and string values. It supports quoted and unquoted tokens,
-escapes, comments, a UTF-8 BOM and duplicate keys. Unknown fields survive a round trip. The editor
+escapes, comments, a UTF-8 BOM and duplicate keys. Key lookup is case-insensitive.
+Edits preserve the spelling of existing keys and retain unknown fields. The editor
 changes only the destination/source `apps` maps; saving uses `QSaveFile` (temporary file plus rename)
 and then fsyncs the parent directory. A backup is stored in the operation directory before any edit.
 
@@ -124,8 +129,9 @@ and then fsyncs the parent directory. A backup is stored in the operation direct
 - Sparse files are copied by data extent using `SEEK_HOLE`/`SEEK_DATA` when supported, with a normal
   copy fallback only for unsupported extent queries. I/O errors stop the copy.
 - Normal and sparse copies compute a source SHA-256 while copying. Full verification reuses it only
-  after checking source size, timestamps, inode and ctime; otherwise it hashes both sides. Reflinks,
-  skipped files and hardlink duplicates have no copy-time hash and always fall back.
+  on ext4, XFS, Btrfs, F2FS, tmpfs and ZFS, after checking device, inode, size, mtime and ctime.
+  The ctime must predate the start of copying by at least two complete seconds. Other filesystems,
+  recent edits, reflinks, skipped files and hardlink duplicates require hashing both sides.
 - Verification compares types, path sets, sizes and symlink targets. Full mode hashes every file;
   up to four verification workers hash independent files concurrently, with serialized, monotonic
   progress.

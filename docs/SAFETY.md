@@ -9,6 +9,9 @@ and ordering described here; do not weaken them casually.
   processes.
 - The game is fully installed, not updating, validating, downloading or otherwise busy.
 - The destination is an existing Steam library registered in `libraryfolders.vdf`.
+- Both library directories and their `steamapps` subdirectories must exist. A missing
+  library cannot borrow the free-space reading of its parent filesystem. Cached capacity
+  stays hidden until a fresh scan completes.
 - The user has write access to both libraries and enough free space.
 - No destination game, manifest, shader cache, Workshop data, or **different** Proton prefix exists.
 - The destination filesystem can represent every filename (NTFS/exFAT/FAT32 checks run first).
@@ -65,7 +68,9 @@ For full verification, the mover requests writeback on the destination filesyste
 checking each copied, repaired or reused component. A reported sync error stops the move.
 The mover asks Linux to discard cached destination pages before reading the files. The
 filesystem may retain them, so a matching checksum cannot guarantee physical media readback.
-Both verification modes retain the final sync before committing the manifest.
+Full verification rereads the source on Windows-compatible, FUSE and unknown filesystems.
+It also rereads recently changed files to reduce the risk of missing two edits within the
+same filesystem timestamp interval. Both verification modes retain the final sync before committing the manifest.
 
 The executor also compares the bytes actually copied (or verified during a resume) with the planned
 component size. A size mismatch stops the move before the destination manifest or library database
@@ -108,6 +113,11 @@ Each operation writes to `~/.local/state/steam-library-mover/operations/<opId>/`
 - `log.txt` — human-readable operation log.
 - `backup/libraryfolders.vdf` — original library database.
 - `backup/appmanifest_<appid>.acf` — original manifest.
+
+Keep the state directory on a filesystem that enforces Unix permissions. The mover
+checks mode 0600 before writing journal or backup data and stops if the filesystem
+cannot enforce it. This requirement applies to the state directory even when the game
+library is on a separate drive.
 
 Journal and log files are mode 0600. They contain local paths but no Steam credentials or
 environment data. After a move finishes, operations in a final state (`done`,
@@ -195,7 +205,9 @@ and manifests cannot be left in a half-updated state.
 
 In a batch queue, each successful move refreshes the VDF snapshot before the next game so that the
 next manifest/VDF commit sees the updated library database. Free-space planning reserves the full
-batch requirement (including the safety margin) before queueing.
+batch requirement before queueing. Review recalculates the bytes and safety margin for
+each selected game on each affected filesystem when you change the selection. Keeping
+source backups removes the expected space savings from the estimate.
 
 ## Deletion safety
 
